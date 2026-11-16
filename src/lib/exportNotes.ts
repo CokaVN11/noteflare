@@ -16,7 +16,7 @@ const ATTACHMENT_URL = /\/api\/blobs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 
 /** Markdown with YAML frontmatter; the same format the CLI's `export` writes. */
 export function toMarkdownFile(n: Note): string {
-  const lines = ['---', `title: ${JSON.stringify(n.title)}`]
+  const lines = ['---', `title: ${JSON.stringify(n.title)}`, `noteflare_id: ${n.id}`]
   if (n.labels.length) lines.push(`tags: [${n.labels.map((l) => JSON.stringify(l)).join(', ')}]`)
   if (n.reminder) lines.push(`reminder: ${new Date(n.reminder).toISOString()}`)
   if (n.color !== 'default') lines.push(`color: ${n.color}`)
@@ -139,6 +139,7 @@ export async function decryptBackup(backup: BackupFile, dek: CryptoKey): Promise
       const payload = await decryptNote(dek, row.id, row.ciphertext, row.iv)
       notes.push({
         ...payload,
+        originalId: row.id,
         pinned: !!row.pinned,
         archived: !!row.archived,
         modifiedAt: Number.isFinite(row.position) ? row.position : Date.now(),

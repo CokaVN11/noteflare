@@ -9,6 +9,7 @@ import {
   isImportMediaPath,
   isKeepPath,
   isMarkdownPath,
+  isNoteId,
   isTextExportPath,
   isZipPath,
   MAX_EXPORT_BYTES,
@@ -87,6 +88,7 @@ export function parseMarkdown(path: string, raw: string, modifiedAt = Date.now()
   if (folder) labels.add(folderLabel(folder))
 
   return {
+    ...(isNoteId(meta.noteflare_id) ? { originalId: meta.noteflare_id } : {}),
     title: title.slice(0, 300),
     body: text.replace(/^\n+/, '').replace(/\s+$/, ''),
     color: NOTE_COLORS.includes(meta.color as NoteColor) ? (meta.color as NoteColor) : 'default',

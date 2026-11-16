@@ -686,6 +686,7 @@ export class NoteSync {
       fresh.map(async (p) => {
         const note: Note = {
           ...emptyNote(),
+          ...(p.originalId ? { id: p.originalId } : {}),
           title: p.title,
           body: p.body,
           color: p.color,
