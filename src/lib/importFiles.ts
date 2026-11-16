@@ -20,6 +20,8 @@ export interface ImportImage {
 }
 
 export interface ParsedNote extends NotePayload {
+  /** The id the note had in the Markdown file it was exported to, so a re-import keeps its links. */
+  originalId?: string
   pinned: boolean
   archived: boolean
   /** Original last edit: orders the list and is shown until the note is edited. */
@@ -29,6 +31,8 @@ export interface ParsedNote extends NotePayload {
   sourcePath: string
   images?: ImportImage[]
 }
+
+export const isNoteId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)
 
 export const MD_EXT = /\.(md|markdown|mdown|mkd)$/i
 /** Tool/system folders common in Obsidian vaults, git repos… */
@@ -122,18 +126,24 @@ export const dedupeKey = (n: Keyed) => {
   const names = imageNames(n)
   return names.length ? `${textKey(n)}\u0000${names.join('\u0000')}` : textKey(n)
 }
-/** The parsed notes that are not already there (and not twice in `parsed`). */
-export function freshNotes(parsed: ParsedNote[], existing: Iterable<Pick<NotePayload, 'title' | 'body'>>): ParsedNote[] {
+/**
+ * The parsed notes that are not already there (and not twice in `parsed`). A note that carries
+ * its `originalId` is a duplicate when that id exists, whatever its text; others go by text.
+ */
+export function freshNotes(parsed: ParsedNote[], existing: Iterable<Pick<NotePayload, 'title' | 'body'> & { id?: string }>): ParsedNote[] {
   const seen = new Set<string>()
+  const knownIds = new Set<string>()
   const byText = new Map<string, string[][]>() // image names of each existing note with that title and text
   for (const n of existing) {
+    if (n.id) knownIds.add(n.id)
     seen.add(dedupeKey(n))
     const key = textKey(n)
     byText.set(key, [...(byText.get(key) ?? []), imageNames(n)])
   }
   return parsed.filter((p) => {
     const key = dedupeKey(p)
-    if (seen.has(key)) return false
+    if (p.originalId ? knownIds.has(p.originalId) : seen.has(key)) return false
+    if (p.originalId) knownIds.add(p.originalId)
     if (p.images?.length) {
       // An earlier import that had to skip some or all of this note's images stored the note without them.
       const mine = new Set(imageNames(p))

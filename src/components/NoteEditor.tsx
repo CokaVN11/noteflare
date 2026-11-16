@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { ListChecks, Paperclip, SquareCode } from 'lucide-react'
+import { Link2, ListChecks, Network, Paperclip, SquareCode } from 'lucide-react'
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -12,6 +12,7 @@ import { contentChanged } from '@/lib/noteModel'
 import { noteDates } from '@/lib/crypto'
 import { supportsViewTransitions, VT_CLASS } from '@/lib/motion'
 import { dateLocale, useI18n } from '@/i18n'
+import { noteLinkText } from '@/lib/noteLinks'
 import { NoteMarkdown } from './NoteMarkdown'
 import { NoteActions, PinButton } from './NoteActions'
 import { ReminderMenu } from './ReminderMenu'
@@ -25,6 +26,10 @@ interface Props {
   /** View-transition name shared with the card/button that opened the editor, so it grows out of it. */
   transitionName?: string
   allLabels: string[]
+  noteLinks: ReadonlyMap<string, Note>
+  backlinks?: ReadonlyMap<string, string>
+  onFollow: (draft: Note, id: string) => void
+  onGraph: (draft: Note) => void
   /** 'saving' while a change is being encrypted/pushed; 'local' when offline and saved only on this device. */
   saveState: 'saving' | 'local' | 'idle'
   onSave: (note: Note) => void
@@ -36,17 +41,19 @@ interface Props {
 /** Existing notes with text open in reading mode; new and empty ones open for typing. */
 const opensInPreview = (note: Note | null) => !!note?.body && note.version > 0
 
-export function NoteEditor({ note, transitionName, allLabels, saveState, onSave, onClose, onDeleteForever, onDuplicate }: Props) {
+export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlinks, onFollow, onGraph, saveState, onSave, onClose, onDeleteForever, onDuplicate }: Props) {
   const { t } = useI18n()
   const [draft, setDraft] = useState<Note | null>(note)
   const [preview, setPreview] = useState(() => opensInPreview(note))
   // Take the opened note during render, not in an effect: the dialog must be in the
   // DOM when the view transition captures the new state, or the backdrop isn't its
   // own layer and the header and cards show through it while the editor opens.
+  const [linkSearch, setLinkSearch] = useState<{ from: number; to: number; query: string } | null>(null)
   const [draftId, setDraftId] = useState(note?.id)
   if (note?.id !== draftId) {
     setDraftId(note?.id)
     setDraft(note)
+    setLinkSearch(null)
     setPreview(opensInPreview(note))
   }
   const bodyRef = useRef<HTMLTextAreaElement>(null)
@@ -74,6 +81,7 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
     })
 
   const edit = (mode: 'edit' | 'preview') => {
+    setLinkSearch(null)
     setPreview(mode === 'preview')
     if (mode === 'edit') focusBody()
   }
@@ -140,6 +148,19 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
     setDraft(next)
     if (!isNew || !isEmptyNote(next)) onSave(next)
     if (closeAfter) onClose(next)
+  }
+
+  const linkOptions = linkSearch ? [...noteLinks.values()]
+    .filter((note) => note.id !== draft.id && (note.title || t('card.untitled')).toLowerCase().includes(linkSearch.query.toLowerCase()))
+    .slice(0, 8) : []
+
+  const insertLink = (target: Note) => {
+    const el = bodyRef.current
+    if (!el || !linkSearch) return
+    const { from, to } = linkSearch
+    const text = noteLinkText(target.id, target.title || t('card.untitled'))
+    applyTo(el, { from, to, text, selStart: from + text.length, selEnd: from + text.length })
+    setLinkSearch(null)
   }
 
   const canAttach = !!attachments?.enabled && !draft.trashedAt
@@ -214,6 +235,12 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
               }
             : null),
         }}
+        onEscapeKeyDown={(e) => {
+          if (linkSearch) {
+            e.preventDefault()
+            setLinkSearch(null)
+          }
+        }}
         onOpenAutoFocus={(e) => {
           if (!isNew) e.preventDefault()
         }}
@@ -271,7 +298,7 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
               title={t('ed.doubleClick')}
             >
               {draft.body ? (
-                <NoteMarkdown source={draft.body} onToggleTask={(i) => change({ body: toggleTask(draft.body, i) })} />
+                <NoteMarkdown source={draft.body} noteTitle={(id) => noteLinks.get(id)?.title} openNote={(id) => onFollow(draft, id)} onToggleTask={(i) => change({ body: toggleTask(draft.body, i) })} />
               ) : (
                 <p className="text-muted-foreground">{t('ed.noContent')}</p>
               )}
@@ -281,7 +308,15 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
               key="edit"
               dir="auto"
               ref={bodyRef}
-              onKeyDown={onBodyKey}
+              onKeyDown={(e) => {
+                if (linkSearch && linkOptions[0] && e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  insertLink(linkOptions[0])
+                  return
+                }
+                if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') setLinkSearch(null)
+                onBodyKey(e)
+              }}
               onPaste={(e) => {
                 const cd = e.clipboardData
                 const area = e.currentTarget
@@ -311,11 +346,40 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
               aria-keyshortcuts="Control+Enter Meta+Enter Control+Shift+L Meta+Shift+L"
               autoFocus={isNew}
               value={draft.body}
-              onChange={(e) => change({ body: e.target.value })}
+              onChange={(e) => {
+                const { value, selectionStart: to } = e.currentTarget
+                change({ body: value })
+                const match = !draft.trashedAt && /\[\[([^\[\]\n]*)$/.exec(value.slice(0, to))
+                setLinkSearch(match ? { from: match.index, to, query: match[1] } : null)
+              }}
+              onClick={() => setLinkSearch(null)}
               placeholder={t('ed.body')}
               spellCheck
               className="field-sizing-content min-h-36 w-full resize-none bg-transparent leading-relaxed outline-none placeholder:text-muted-foreground animate-in fade-in-0 duration-200"
             />
+          )}
+          {!preview && linkSearch && (
+            <div className="rounded-lg border border-border p-2">
+              <p className="px-2 py-1 text-xs text-muted-foreground">{t('graph.linkNote')}</p>
+              {linkOptions.length ? linkOptions.map((note) => (
+                <Button key={note.id} variant="ghost" size="sm" className="flex w-full justify-start" onClick={() => insertLink(note)}>
+                  <span className="truncate">{note.title || t('card.untitled')}</span>
+                </Button>
+              )) : <p className="px-2 py-1 text-sm">{t('graph.noMatches')}</p>}
+            </div>
+          )}
+          {preview && !!backlinks?.size && (
+            <section className="mt-4 border-t border-foreground/15 pt-3">
+              <h3 className="mb-1 text-sm font-semibold">{t('graph.backlinks')}</h3>
+              {[...backlinks].map(([id, excerpt]) => (
+                <div key={id} className="mb-2">
+                  <Button variant="ghost" size="sm" className="max-w-full" onClick={() => onFollow(draft, id)}>
+                    <span className="truncate">{noteLinks.get(id)?.title || t('card.untitled')}</span>
+                  </Button>
+                  {excerpt && <p className="px-2 text-xs text-muted-foreground">{excerpt}</p>}
+                </div>
+              ))}
+            </section>
           )}
         </div>
 
@@ -373,11 +437,31 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
             </Tooltip>
           )}
           {!draft.trashedAt && (
-            <Tooltip label={t('ed.codeBlock')}>
-              <Button variant="ghost" size="icon-sm" aria-label={t('ed.codeBlock')} onClick={codeBlock}>
-                <SquareCode />
-              </Button>
-            </Tooltip>
+            <>
+              <Tooltip label={t('ed.codeBlock')}>
+                <Button variant="ghost" size="icon-sm" aria-label={t('ed.codeBlock')} onClick={codeBlock}>
+                  <SquareCode />
+                </Button>
+              </Tooltip>
+              <Tooltip label={t('graph.linkNote')}>
+                <Button variant="ghost" size="icon-sm" aria-label={t('graph.linkNote')} onClick={() => {
+                  const insert = (el: HTMLTextAreaElement) => {
+                    const from = el.selectionStart
+                    applyTo(el, { from, to: el.selectionEnd, text: '[[', selStart: from + 2, selEnd: from + 2 })
+                  }
+                  if (bodyRef.current) insert(bodyRef.current)
+                  else {
+                    edit('edit')
+                    requestAnimationFrame(() => { if (bodyRef.current) insert(bodyRef.current) })
+                  }
+                }}><Link2 /></Button>
+              </Tooltip>
+              {noteLinks.has(draft.id) && (
+                <Tooltip label={t('graph.around')}>
+                  <Button variant="ghost" size="icon-sm" aria-label={t('graph.around')} onClick={() => onGraph(draft)}><Network /></Button>
+                </Tooltip>
+              )}
+            </>
           )}
           {canAttach && (
             <>
