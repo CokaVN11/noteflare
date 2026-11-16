@@ -11,12 +11,15 @@ export interface SourceFile {
 }
 
 export interface ParsedNote extends NotePayload {
+  originalId?: string
   pinned: boolean
   archived: boolean
   /** Used for ordering: most recently modified files first. */
   modifiedAt: number
   sourcePath: string
 }
+
+export const isNoteId = (id: unknown): id is string => typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)
 
 const MD_EXT = /\.(md|markdown|mdown|mkd)$/i
 /** Tool/system folders common in Obsidian vaults, git repos… */
@@ -118,6 +121,7 @@ export function parseMarkdown(path: string, raw: string, modifiedAt = Date.now()
   if (folder) labels.add(folderLabel(folder))
 
   return {
+    ...(isNoteId(meta.noteflare_id) ? { originalId: meta.noteflare_id } : {}),
     title: title.slice(0, 300),
     body: text.replace(/^\n+/, '').replace(/\s+$/, ''),
     color: NOTE_COLORS.includes(meta.color as NoteColor) ? (meta.color as NoteColor) : 'default',

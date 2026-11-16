@@ -14,6 +14,8 @@ import { useTheme } from '@/hooks/useTheme'
 import { useInstallPrompt } from '@/lib/pwa'
 import { NoteCard, type ReorderHandlers } from './NoteCard'
 import { neighbourId, reorderPosition } from '@/lib/reorder'
+import { indexNoteLinks } from '@/lib/noteLinks'
+import { NoteGraph } from './NoteGraph'
 import { NoteEditor } from './NoteEditor'
 import { ChangePassphraseDialog } from './ChangePassphraseDialog'
 import { IntegrationsDialog } from './IntegrationsDialog'
@@ -53,6 +55,8 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
   const { canInstall, install, needsIosHelp } = useInstallPrompt()
   const [iosHelpOpen, setIosHelpOpen] = useState(false)
   const store = useNotes(dek)
+  const graph = useMemo(() => indexNoteLinks(store.notes), [store.notes])
+  const [graphMode, setGraphMode] = useState<{ center: string | null } | null>(null)
   const { theme, setTheme } = useTheme()
   const [view, setView] = useState<View>({ kind: 'notes' })
   const [query, setQuery] = useState('')
@@ -329,10 +333,13 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     return () => window.clearTimeout(timer)
   }, [focusId])
 
-  const closeEditor = (n: Note) => {
+  const closeEditor = (n: Note, next: Note | null = null, showGraph = false) => {
     // Promote the card before the old state is captured, then close.
     flushSync(() => setFocusId(n.id))
-    transition(() => setEditing(null))
+    transition(() => {
+      setEditing(next)
+      if (showGraph) setGraphMode({ center: n.id })
+    })
     if (isEmptyNote(n) && n.version === 0) return discard(n.id)
     if (n.trashedAt && !n.archived)
       toast(t('nb.movedToTrash'), {
@@ -551,6 +558,9 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
             <Chip active={view.kind === 'notes'} onClick={() => go({ kind: 'notes' })} count={counts.notes}>
               {t('nb.notes')}
             </Chip>
+            <Chip active={!!graphMode} onClick={() => setGraphMode({ center: null })}>
+              {t('graph.title')}
+            </Chip>
             {labels.map((l) => (
               <Chip key={l} active={view.kind === 'label' && view.label === l} onClick={() => go({ kind: 'label', label: l })} title={l}>
                 <span className="block max-w-[14rem] truncate">#{l}</span>
@@ -639,11 +649,25 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
         note={editing}
         transitionName={editing ? (isNewDraft ? 'composer' : vtName(editing.id)) : undefined}
         allLabels={labels}
+        noteLinks={graph.live}
+        backlinks={editing ? graph.incoming.get(editing.id) : undefined}
+        onFollow={(draft, id) => {
+          const target = graph.live.get(id)
+          if (target && target.id !== draft.id) closeEditor(draft, target)
+        }}
+        onGraph={(draft) => closeEditor(draft, null, true)}
         saveState={saveState}
         onSave={(n) => upsert(n)}
         onClose={closeEditor}
         onDeleteForever={deleteForever}
       />
+      <NoteGraph graph={graph} mode={graphMode} onMode={setGraphMode} onOpenNote={(id) => {
+        const note = graph.live.get(id)
+        if (note) transition(() => {
+          setGraphMode(null)
+          setEditing(note)
+        })
+      }} />
       <ChangePassphraseDialog open={pwOpen} onOpenChange={setPwOpen} />
       <IntegrationsDialog open={intOpen} onOpenChange={setIntOpen} />
       <BackupDialog open={backupOpen} onOpenChange={setBackupOpen} dek={dek} notes={store.notes} onImport={(found) => importMany(found)} />

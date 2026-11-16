@@ -585,9 +585,11 @@ export class NoteSync {
    */
   importMany = async (parsed: ParsedNote[], onProgress?: (done: number, total: number) => void): Promise<ImportResult> => {
     const seen = new Set([...this.snap.notes.values()].filter((n) => !n.trashedAt).map(dedupeKey))
+    const knownIds = new Set(this.snap.notes.keys())
     const fresh = parsed.filter((p) => {
       const key = dedupeKey(p)
-      if (seen.has(key)) return false
+      if (p.originalId ? knownIds.has(p.originalId) : seen.has(key)) return false
+      if (p.originalId) knownIds.add(p.originalId)
       seen.add(key)
       return true
     })
@@ -598,6 +600,7 @@ export class NoteSync {
       fresh.map(async (p) => {
         const note: Note = {
           ...emptyNote(),
+          ...(p.originalId ? { id: p.originalId } : {}),
           title: p.title,
           body: p.body,
           color: p.color,

@@ -1,6 +1,7 @@
 import { memo, type ComponentProps } from 'react'
 import { Markdown, type MarkdownComponents } from '@tanstack/markdown/react'
 import { cn } from '@/lib/utils'
+import { noteLinkId } from '@/lib/noteLinks'
 import { useI18n } from '@/i18n'
 import { highlightCode } from '@/lib/highlight'
 import { AttachmentImage, attachmentIdOf } from '@/lib/attachments'
@@ -15,20 +16,34 @@ interface Props {
    * images are shown as their alt text, so rendering never contacts a third-party server.
    */
   images?: boolean
+  openNote?: (id: string) => void
+  noteTitle?: (id: string) => string | undefined
 }
 
 /**
  * Renders Markdown with TanStack Markdown. The library escapes raw HTML and drops
  * executable URLs (javascript:…) by default, so no extra sanitizing step is needed.
  */
-export const NoteMarkdown = memo(function NoteMarkdown({ source, onToggleTask, className, images = true }: Props) {
+export const NoteMarkdown = memo(function NoteMarkdown({ source, onToggleTask, className, images = true, openNote, noteTitle }: Props) {
   const { t } = useI18n()
   let taskIndex = 0 // render order matches source order
 
   const components: MarkdownComponents = {
-    a: (props: ComponentProps<'a'>) => (
-      <a {...props} target="_blank" rel="noopener noreferrer nofollow" onClick={(e) => e.stopPropagation()} />
-    ),
+    a: (props: ComponentProps<'a'>) => {
+      const id = noteLinkId(props.href)
+      if (id) {
+        const title = noteTitle?.(id)
+        if (!openNote || title === undefined) return <span>{props.children}</span>
+        return (
+          <a href={props.href} onClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            openNote(id)
+          }}>{title || props.children}</a>
+        )
+      }
+      return <a {...props} target="_blank" rel="noopener noreferrer nofollow" onClick={(e) => e.stopPropagation()} />
+    },
     input: (props: ComponentProps<'input'>) => {
       if (props.type !== 'checkbox') return <input {...props} />
       const index = taskIndex++

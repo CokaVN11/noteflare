@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import type { BatchNoteItem, EncryptedNote, PutNoteBody } from '../shared/types'
 import { ApiError } from '../src/lib/api'
 import { decryptNote, encryptNote } from '../src/lib/crypto'
+import { toMarkdownFile } from '../src/lib/exportNotes'
+import { parseMarkdown } from '../src/lib/importMarkdown'
+import { indexNoteLinks, noteLinkText } from '../src/lib/noteLinks'
 import { emptyNote } from '../src/lib/noteModel'
 import { createLocalStore, type LocalStore } from '../src/lib/sync/localStore'
 import { NoteSync, type SyncApi } from '../src/lib/sync/engine'
@@ -328,6 +331,28 @@ describe('offline-first sync', () => {
     await e.sync()
     expect(server.rows.size).toBe(3)
     expect(e.getSnapshot().status.pending).toBe(0)
+  })
+})
+
+describe('linked Markdown imports', () => {
+  it('restores links by ID on a second device, and repeats without adding duplicates', async () => {
+    const target = { ...emptyNote(), title: 'Same title' }
+    const other = { ...emptyNote(), title: target.title }
+    const source = { ...emptyNote(), title: 'Source', body: noteLinkText(target.id, target.title) }
+    const parsed = [source, target, other].map((note) => parseMarkdown(note.id + '.md', toMarkdownFile(note)))
+    const importer = newEngine()
+    await importer.start()
+    expect(await importer.importMany(parsed)).toMatchObject({ created: 3, duplicates: 0 })
+    expect(await importer.importMany(parsed)).toMatchObject({ created: 0, duplicates: 3 })
+    importer.stop()
+
+    store = createLocalStore(`test-${++dbCount}`)
+    const secondDevice = newEngine()
+    await secondDevice.start()
+    const graph = indexNoteLinks([...secondDevice.getSnapshot().notes.values()])
+    expect([...graph.outgoing.get(source.id)!]).toEqual([target.id])
+    expect(graph.incoming.has(other.id)).toBe(false)
+    secondDevice.stop()
   })
 })
 
