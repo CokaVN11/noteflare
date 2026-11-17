@@ -17,7 +17,19 @@ export interface VaultRecord {
   wrappedDek: string // base64(iv || ciphertext)
   recoveryDek: string // base64(iv || ciphertext)
   version: number
+  /** Passkeys that can unlock the vault (WebAuthn PRF). Sent by GET /vault; ignored by PUT /vault. */
+  passkeys?: PasskeyRecord[]
 }
+
+export interface PasskeyRecord {
+  id: string // WebAuthn credential id, base64url
+  name: string
+  salt: string // base64, 32 bytes: the PRF input
+  wrappedDek: string // base64(iv || ciphertext)
+  createdAt: number
+}
+
+export const MAX_PASSKEYS = 10
 
 export interface EncryptedNote {
   id: string
@@ -50,7 +62,7 @@ export interface MeResponse {
   auth: 'session' | 'token'
   /** What the caller may do: a session or write token can change notes; a read token can only read. */
   scope: TokenScope
-  /** True when this deployment has storage for encrypted image attachments (an R2 bucket). */
+  /** True when this deployment has storage for encrypted attachments (an R2 bucket). */
   attachments: boolean
 }
 
@@ -102,7 +114,37 @@ export const BATCH_MAX_BYTES = 8 * 1024 * 1024
 
 // ---------------------------------------------------------------- attachments
 
-/** Largest image a note can carry, before encryption. */
+/** Largest file a note can carry, before encryption. */
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
-/** Image types clients accept; anything else is refused on upload and never rendered. */
+/** Image types clients show inside a note; any other attachment is only ever offered as a download. */
 export const ATTACHMENT_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'] as const
+
+// ---------------------------------------------------------------- shared links
+
+/** A read-only link to a snapshot of one note. The key is only in the link's #fragment. */
+export interface ShareInfo {
+  id: string // base64url, 22 chars
+  noteId: string
+  expiresAt: number | null
+  createdAt: number
+}
+
+export interface CreateShareBody {
+  id: string
+  noteId: string
+  ciphertext: string // base64, AES-GCM of {title, body}, AAD "share:<id>"
+  iv: string // base64
+  /** Days until it stops working; null = never. */
+  days: 1 | 7 | 30 | null
+}
+
+/** What the public share endpoint returns: ciphertext only. */
+export interface SharedNote {
+  ciphertext: string
+  iv: string
+  expiresAt: number | null
+}
+
+export const SHARE_DAYS = [1, 7, 30, null] as const
+export const MAX_SHARES_PER_USER = 200
+export const SHARE_ID_RE = /^[A-Za-z0-9_-]{22}$/

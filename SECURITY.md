@@ -30,6 +30,7 @@ NoteFlare is pre-1.0. Only the latest release on `main` gets security fixes, so 
 - **Swapping or replaying ciphertext between notes.** Each note is encrypted with its id as additional authenticated data, so moved ciphertext fails to decrypt.
 - **Leaked API tokens, with a strong passphrase.** A token only ever yields ciphertext and the wrapped key; reading notes needs the passphrase too. See the caveat below.
 - **Forged identity headers and Access misconfiguration.** The Worker verifies the Cloudflare Access JWT's signature, issuer and audience itself, so a Bypass policy or a missing Access app never opens `/api`. The optional `ALLOWED_EMAILS` list is checked on top of the Access policy, for sessions and tokens alike.
+- **Guessing tokens or flooding the setup.** Requests that carry an API token are limited to 60 a minute per IP address, and the first-run setup to 10 a minute (Workers rate-limit bindings in `wrangler.jsonc`; over the limit → `429`). Tokens are random 256-bit values, so the limit mainly stops wasted requests and noisy scans.
 - **A local-development setting left on in production.** `DEV_USER_EMAIL` only works for requests to `localhost`; anywhere else the app stays locked.
 - **Cross-site requests.** Writes need `Content-Type: application/json` (so browsers preflight them), `/api` sends no CORS headers, and `/api/v1` ignores cookies.
 - **Third-party requests from the app.** Notes and the vault never leave your deployment. The CSP limits connections to your own origin, and release notes are shown without images, so viewing them doesn't contact another server.
@@ -40,11 +41,15 @@ NoteFlare is pre-1.0. Only the latest release on `main` gets security fixes, so 
 - **A malicious build of the front end.** If whoever controls your deployment ships modified JavaScript, it can capture your passphrase. You run your own deployment, so this is you, but review changes you pull.
 - **Weak passphrases.** Argon2id slows guessing; it doesn't make "password1" safe.
 - **Metadata analysis.** See the table below.
+- **Someone who can use your unlocked device's passkeys.** A passkey unlocks NoteFlare like the passphrase does. Anyone who passes your device's Face ID, Touch ID or PIN, or your passkey provider's account (for synced passkeys), can unlock. Remove a passkey in NoteFlare when you lose that device.
 - **Losing both your passphrase and recovery code.** There is no backdoor, so there is no recovery.
 - **Offline guessing after a leak.** Anyone who gets the wrapped key and salt can try passphrases offline at Argon2id speed. That includes a leaked token (read or write), a copy of the database, or the offline copy on a lost device. A long passphrase makes this impractical; a short one doesn't. Treat tokens like a copy of your encrypted database.
 - **A malicious server rolling notes back or hiding them.** Encryption stops the server reading or forging content. It can still serve an older version of a note, withhold or delete notes, or change the unencrypted flags (pinned, archived, trashed), which could send a note to the trash to be purged. Keep exports (`noteflare export`) of anything you can't lose.
 - **Remote images in your own notes.** `![](https://…)` in a note loads that image when the note is shown, which tells the image's host your IP address. Images are fetched without a referrer, but avoid remote images in sensitive notes.
 - **Exports you download.** A Markdown export is plain text and decrypted images. The encrypted backup stays encrypted, but anyone holding it can try passphrases offline, like a copy of the database.
+- **Someone else finishing a new deployment's setup.** Until its login exists, NoteFlare's first screen accepts a Cloudflare API token to create it. The token is accepted only if it can read a random code kept in this deployment's D1 database; the code never leaves the Worker, so a token for another account can't finish the setup. The token is used once and never stored.
+- **Anyone holding a shared link.** A shared link carries its own key after `#`, so whoever has the whole link can read that snapshot of the note until it expires or you revoke it. Send links only to people you trust; revoke them when they are no longer needed. The key never reaches the server, the share page loads no scripts or images from elsewhere and sends no referrer, but a link pasted into a chat or a browser history is readable by whoever sees it there.
+- **A stolen "Update now" token.** If you set `GITHUB_UPDATE_TOKEN`, it is kept as a Worker secret and never sent to the browser; only a signed-in Access session can use it, never an API token. Anyone who gets it can run your repository's workflows, which deploy whatever the workflow pulls. Scope it to that one repository with Actions access only, give it an expiry, and delete it on GitHub if you suspect a leak.
 - **Abuse by people you let in.** NoteFlare has no per-user quotas. Anyone your Access policy (and `ALLOWED_EMAILS`) admits can store notes until the D1 free tier runs out, so keep the policy narrow.
 
 ### What the server can and can't see
@@ -52,11 +57,13 @@ NoteFlare is pre-1.0. Only the latest release on `main` gets security fixes, so 
 | Visible to the server (and Cloudflare) | Encrypted, never visible |
 | --- | --- |
 | Your Cloudflare Access email | Note titles |
-| How many notes and images you have, their ids and ciphertext sizes | Note bodies and attached images |
-| Created/updated timestamps and version numbers | Labels, and the file type of each image |
+| How many notes and attachments you have, their ids and ciphertext sizes | Note bodies, attached images and files |
+| Created/updated timestamps and version numbers | Labels, and the name and type of each attachment |
 | Pinned, archived and trashed flags, sort position | Colors |
 | Argon2id salt and parameters, wrapped (encrypted) keys | Your passphrase, recovery code and data key |
+| Passkey names, credential ids and PRF salts | The secret each passkey's PRF returns |
 | API token names, scopes, prefixes and last-used times (token values are stored only as SHA-256 hashes) | |
+| Shared links: which note each one points to, when it was created and expires | The shared snapshot (title and text) and its key |
 | Request IPs and times, as for any Cloudflare Worker | |
 
 The Worker makes one kind of outbound request: every few hours it asks the GitHub API for the latest NoteFlare release, so the app can show an update notice. The request contains no user data. Set `UPDATE_CHECK_REPO` to `"off"` to disable it.
@@ -69,6 +76,7 @@ The Worker makes one kind of outbound request: every few hours it asks the GitHu
 | Create, update, trash or delete notes | | ✓ | ✓ |
 | Change the passphrase (re-wrap keys) | | | ✓ |
 | Create or revoke tokens | | | ✓ |
+| Add or remove passkeys | | | ✓ |
 
 Tokens are accepted only on `/api/v1`, never as cookies, so they can't be used for CSRF. The web app's `/api` routes accept only a Cloudflare Access session.
 
@@ -78,6 +86,7 @@ Tokens are accepted only on `/api/v1`, never as cookies, so they can't be used f
 - [ ] `ALLOWED_EMAILS` lists the same email(s) as a second lock.
 - [ ] `DEV_USER_EMAIL` is not set in production (it's ignored there, but there's no reason to set it).
 - [ ] If `/api/v1` uses a Bypass policy, add a Cloudflare rate-limiting rule for `/api/v1/*` (one rule is available on the free plan).
+- [ ] Only `/s/*` and `/api/share/*` are public (Bypass) for shared links; everything else stays behind your Access policy. Revoke shared links you no longer need.
 - [ ] Tokens have an expiry and the narrowest scope that works; revoke the ones you no longer use.
 - [ ] Your passphrase is long (a sentence of 5+ words), and the recovery code is stored somewhere separate from it.
 - [ ] You pull releases regularly; **About and updates** in the app tells you when one is out.
@@ -86,9 +95,10 @@ Tokens are accepted only on `/api/v1`, never as cookies, so they can't be used f
 
 - Passphrase → **Argon2id** (64 MiB, t=3, p=1) → key-encryption key.
 - Recovery code (Crockford base32) → **HKDF-SHA256** → recovery key.
+- Passkey: WebAuthn **PRF** output (32 bytes, for a random 32-byte salt per passkey) → **HKDF-SHA256** (info = credential id) → passkey key. Passkeys don't log in (Cloudflare Access does), so there's no server challenge: only the real passkey can produce the PRF output that unwraps the data key.
 - A random 256-bit data key, wrapped with **AES-256-GCM** under each of those keys.
 - Each note: **AES-256-GCM** with a random 96-bit IV and AAD `note:<id>`.
-- Each attached image: **AES-256-GCM** with a random 96-bit IV and AAD `blob:<id>`; the file type is inside the ciphertext.
+- Each attached image or file: **AES-256-GCM** with a random 96-bit IV and AAD `blob:<id>`; the file name and type are inside the ciphertext. Only PNG, JPEG, GIF, WebP and AVIF are ever displayed; any other file is only saved as a download, never opened inside the app.
 - In the browser the data key is a non-extractable `CryptoKey` held only in memory.
 - Random 96-bit IVs are safe for far more saves than a person makes (the limit is around 2³² encryptions per key).
 

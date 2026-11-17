@@ -4,7 +4,8 @@
  *
  *   passphrase ──Argon2id──► KEK ─┐
  *                                 ├─ AES-GCM wrap ─► wrappedDek  (in D1)
- *   recovery code ──HKDF──► RKEK ─┘                  recoveryDek (in D1)
+ *   recovery code ──HKDF──► RKEK ─┤                  recoveryDek (in D1)
+ *   passkey PRF ────HKDF──► PKEK ─┘                  passkeys.wrappedDek (in D1, one per passkey)
  *
  *   DEK (random AES-256-GCM) ──► encrypts each note, AAD = "note:<id>"
  *                            ──► encrypts each attachment, AAD = "blob:<id>"
@@ -30,6 +31,10 @@ export interface NotePayload {
   body: string
   color: NoteColor
   labels: string[]
+  /** Original creation date (ms) of a note imported from another app. */
+  importedCreatedAt?: number
+  /** Original last-edit date (ms) of an imported note; dropped on its first edit here. */
+  importedUpdatedAt?: number
 }
 
 export const NOTE_COLORS = ['default', 'sand', 'sage', 'sky', 'lilac', 'rose', 'clay', 'slate'] as const
@@ -110,6 +115,36 @@ export async function rewrapVault(
   return { record: next, dek: await unwrap(next.wrappedDek, kek, false) }
 }
 
+// ---------------------------------------------------------------- passkeys
+
+/** Random PRF input for a new passkey (stored with it, not secret). */
+export const newPasskeySalt = () => toB64(randomBytes(32))
+
+/**
+ * Wrap the data key for a passkey. `dek` must be extractable (from unlockWithPassphrase
+ * with `extractable = true`); `prfOutput` is the passkey's PRF result for its salt.
+ */
+export async function wrapDekForPasskey(dek: CryptoKey, prfOutput: BufferSource, credentialId: string): Promise<string> {
+  return wrap(dek, await derivePasskeyKek(prfOutput, credentialId))
+}
+
+/** Unwrap the data key with a passkey's PRF output. Wrong output → WrongSecretError. */
+export async function unlockWithPasskey(wrappedDek: string, prfOutput: BufferSource, credentialId: string, extractable = false) {
+  return unwrap(wrappedDek, await derivePasskeyKek(prfOutput, credentialId), extractable)
+}
+
+async function derivePasskeyKek(prfOutput: BufferSource, credentialId: string): Promise<CryptoKey> {
+  if (prfOutput.byteLength < 32) throw new WrongSecretError()
+  const ikm = await crypto.subtle.importKey('raw', prfOutput, 'HKDF', false, ['deriveKey'])
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: enc('noteflare:passkey:v1'), info: enc(credentialId) },
+    ikm,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['wrapKey', 'unwrapKey'],
+  )
+}
+
 // ---------------------------------------------------------------- notes
 
 export async function encryptNote(dek: CryptoKey, id: string, payload: NotePayload) {
@@ -139,7 +174,30 @@ export async function decryptNote(
     body: typeof raw.body === 'string' ? raw.body : '',
     color: NOTE_COLORS.includes(raw.color as NoteColor) ? (raw.color as NoteColor) : 'default',
     labels: Array.isArray(raw.labels) ? raw.labels.filter((l) => typeof l === 'string') : [],
+    ...dateField('importedCreatedAt', raw.importedCreatedAt),
+    ...dateField('importedUpdatedAt', raw.importedUpdatedAt),
   }
+}
+
+/** Plaintext of a note: the optional import dates only when set. */
+export function notePayload(n: NotePayload): NotePayload {
+  return {
+    title: n.title,
+    body: n.body,
+    color: n.color,
+    labels: n.labels,
+    ...dateField('importedCreatedAt', n.importedCreatedAt),
+    ...dateField('importedUpdatedAt', n.importedUpdatedAt),
+  }
+}
+
+/** The dates to show for a note: the original ones for an imported note. */
+export function noteDates(n: NotePayload & { createdAt: number; updatedAt: number }): { createdAt: number; updatedAt: number } {
+  return { createdAt: n.importedCreatedAt ?? n.createdAt, updatedAt: n.importedUpdatedAt ?? n.updatedAt }
+}
+
+function dateField<K extends string>(key: K, v: unknown): { [P in K]?: number } {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? ({ [key]: v } as { [P in K]?: number }) : {}
 }
 
 // ---------------------------------------------------------------- internals
@@ -233,25 +291,51 @@ export function normalizeRecoveryCode(code: string): string {
 
 // ---------------------------------------------------------------- attachments
 
+/** What a non-image file carries inside its ciphertext. */
+export interface AttachmentFile {
+  /** The file's own name, e.g. "report.pdf". */
+  name: string
+  /** The MIME type the uploader declared. Never use it to display the bytes in the app's origin. */
+  type: string
+}
+
+const MAX_FILE_NAME = 255
+
 /**
- * Encrypt an image for upload. The result is `iv || AES-GCM(type-length || type || bytes)`
- * with AAD "blob:<id>", so the server learns neither the content nor the file type and
- * cannot hand back one attachment in place of another.
+ * Encrypt an attachment for upload. The result is `iv || AES-GCM(plaintext)` with AAD
+ * "blob:<id>", so the server learns neither the content, the file type nor the file name
+ * and cannot hand back one attachment in place of another. The plaintext is
+ *
+ *   image:  type-length (1 byte, never 0) || type || bytes
+ *   file:   0x00 || header-length (2 bytes, big endian) || JSON {"name","type"} || bytes
+ *
+ * Pass `name` to store a file; without it the image layout is used.
  */
-export async function encryptBlob(dek: CryptoKey, id: string, bytes: Uint8Array, type: string): Promise<Uint8Array<ArrayBuffer>> {
-  const typeBytes = enc(type)
-  if (typeBytes.length > 255) throw new Error('Attachment type is too long')
-  const plain = new Uint8Array(1 + typeBytes.length + bytes.length)
-  plain[0] = typeBytes.length
-  plain.set(typeBytes, 1)
-  plain.set(bytes, 1 + typeBytes.length)
+export async function encryptBlob(dek: CryptoKey, id: string, bytes: Uint8Array, type: string, name?: string): Promise<Uint8Array<ArrayBuffer>> {
+  let head: Uint8Array
+  if (name === undefined) {
+    const typeBytes = enc(type)
+    if (!typeBytes.length || typeBytes.length > 255) throw new Error('Attachment type is empty or too long')
+    head = concat(new Uint8Array([typeBytes.length]), typeBytes)
+  } else {
+    const meta: AttachmentFile = { name: name.slice(0, MAX_FILE_NAME), type: type.slice(0, 255) }
+    const header = enc(JSON.stringify(meta))
+    head = concat(new Uint8Array([0, header.length >> 8, header.length & 0xff]), header)
+  }
   const iv = randomBytes(IV_BYTES)
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc(`blob:${id}`) }, dek, plain)
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc(`blob:${id}`) }, dek, concat(head, bytes))
   return concat(iv, new Uint8Array(ct))
 }
 
-/** Decrypt an attachment. The type is reported only if it is an image type clients accept. */
-export async function decryptBlob(dek: CryptoKey, id: string, data: Uint8Array): Promise<{ bytes: Uint8Array<ArrayBuffer>; type: string }> {
+/**
+ * Decrypt an attachment. `type` is an image type clients accept, or
+ * "application/octet-stream" for everything else; `file` is set for a stored file.
+ */
+export async function decryptBlob(
+  dek: CryptoKey,
+  id: string,
+  data: Uint8Array,
+): Promise<{ bytes: Uint8Array<ArrayBuffer>; type: string; file?: AttachmentFile }> {
   if (data.length <= IV_BYTES) throw new Error('Attachment is empty')
   const pt = new Uint8Array(
     await crypto.subtle.decrypt(
@@ -261,6 +345,17 @@ export async function decryptBlob(dek: CryptoKey, id: string, data: Uint8Array):
     ),
   )
   const typeLength = pt[0] ?? 0
+  if (typeLength === 0) {
+    if (pt.length < 3) throw new Error('Attachment is damaged')
+    const end = 3 + ((pt[1] << 8) | pt[2])
+    if (end > pt.length) throw new Error('Attachment is damaged')
+    const meta: unknown = JSON.parse(new TextDecoder().decode(pt.subarray(3, end)))
+    const field = (key: string) => {
+      const value = (meta as Record<string, unknown> | null)?.[key]
+      return typeof value === 'string' ? value : ''
+    }
+    return { bytes: pt.slice(end), type: 'application/octet-stream', file: { name: field('name').slice(0, MAX_FILE_NAME), type: field('type') } }
+  }
   const type = new TextDecoder().decode(pt.subarray(1, 1 + typeLength))
   return {
     bytes: pt.slice(1 + typeLength),

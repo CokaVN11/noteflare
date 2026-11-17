@@ -1,20 +1,32 @@
 import { Hono, type Context, type Next } from 'hono'
 import { cors } from 'hono/cors'
-import { getAccessUser, isAccessMissing, isAllowedEmail, type AccessEnv } from './auth'
+import { getAccessUser, isAccessMissing, isAllowedEmail, LOCAL_HOSTS, type AccessEnv } from './auth'
+import { d1Settings, isUnset, needsSetup, resolveAccess, runSetup, SetupError, TOKEN_URL } from './setup'
 import { generateToken, hashToken, toApiToken, tokenPrefix, verifyToken, type TokenRow } from './tokens'
 import { openApiSpec } from './openapi'
-import { versionInfo, type UpdateEnv } from './updates'
+import { backupKey, isBackupDate, listBackups, runScheduledBackups, toNote, toVault, type NoteRow, type VaultRow } from './backups'
+import { dispatchUpdate, selfUpdateRepo, UpdateDispatchError, versionInfo, type UpdateEnv } from './updates'
+import { notifyLive } from './live'
+import { isRateLimited, rateLimitedBody, RETRY_AFTER_S, type RateLimiter } from './rateLimit'
+import { publicShare, purgeShares, revokeNoteShares, sharePage, sharePageHeaders, toShareInfo, type ShareRow } from './shares'
 import {
   BATCH_MAX_BYTES,
   BATCH_MAX_NOTES,
   MAX_ATTACHMENT_BYTES,
+  MAX_PASSKEYS,
+  MAX_SHARES_PER_USER,
+  SHARE_DAYS,
+  SHARE_ID_RE,
   MAX_TOKENS_PER_USER,
   type BatchNoteItem,
   type BatchResult,
   type CreateTokenBody,
   type CreateTokenResponse,
+  type CreateShareBody,
+  type ShareInfo,
   type EncryptedNote,
   type MeResponse,
+  type PasskeyRecord,
   type PutNoteBody,
   type TokenScope,
   type VaultRecord,
@@ -23,9 +35,16 @@ import {
 interface Env extends AccessEnv, UpdateEnv {
   DB: D1Database
   ASSETS: Fetcher
-  /** Optional R2 bucket for encrypted image attachments. Without it the feature is off. */
+  /** Optional R2 bucket for encrypted attachments. Without it the feature is off. */
   ATTACHMENTS?: R2Bucket
+  /** Durable Object namespace for live sync. Without it other devices pick changes up by polling. */
+  LIVE?: DurableObjectNamespace
+  /** Optional per-IP limits (wrangler.jsonc `ratelimits`). Without them nothing is limited. */
+  TOKEN_LIMITER?: RateLimiter
+  SETUP_LIMITER?: RateLimiter
 }
+
+export { LiveSync } from './liveObject'
 
 type Vars = { user: string; scope: TokenScope; via: 'session' | 'token' }
 type Ctx = Context<{ Bindings: Env; Variables: Vars }>
@@ -33,8 +52,8 @@ type Ctx = Context<{ Bindings: Env; Variables: Vars }>
 const MAX_CIPHERTEXT = 512 * 1024 // ~384 KB plaintext / note
 const ID_RE = /^[0-9a-f-]{36}$/i
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/
-/** Encryption adds an IV, an auth tag and the hidden file type to each attachment. */
-const MAX_BLOB_BYTES = MAX_ATTACHMENT_BYTES + 512
+/** Encryption adds an IV, an auth tag and the hidden file name and type to each attachment. */
+const MAX_BLOB_BYTES = MAX_ATTACHMENT_BYTES + 4096
 const TRASH_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
 /** Same bounds the clients enforce before deriving a key (see KDF_LIMITS in packages/client). */
@@ -52,20 +71,25 @@ const api = new Hono<{ Bindings: Env; Variables: Vars }>()
 const isV1 = (c: Ctx) => c.req.path.startsWith('/api/v1/')
 
 api.use('*', async (c, next) => {
+  const access = await accessFor(c)
   if (isV1(c)) {
     const m = /^Bearer\s+(\S+)$/i.exec(c.req.header('Authorization') ?? '')
     if (!m) return unauthorized(c, 'unauthorized', 'Send a NoteFlare API token: Authorization: Bearer nf_…')
+    if (await isRateLimited(c.env.TOKEN_LIMITER, c.req.raw)) return tooMany(c)
     const t = await verifyToken(c.env.DB, m[1], c.executionCtx)
     // A token stops working when its owner is removed from ALLOWED_EMAILS.
-    if (!t || !isAllowedEmail(t.user, c.env)) return unauthorized(c, 'invalid_token', 'This token is unknown, revoked or expired.')
+    if (!t || !isAllowedEmail(t.user, access)) return unauthorized(c, 'invalid_token', 'This token is unknown, revoked or expired.')
     c.set('user', t.user)
     c.set('scope', t.scope)
     c.set('via', 'token')
   } else {
-    const user = await getAccessUser(c.req.raw, c.env)
+    const user = await getAccessUser(c.req.raw, access)
     if (!user) {
-      // Tell a first-time deployer apart from an expired session (see isAccessMissing).
-      const reason = isAccessMissing(c.req.raw, c.env) ? { reason: 'access_not_set_up' } : {}
+      // Tell a first-time deployer apart from an expired session (see isAccessMissing);
+      // `setup` sends a new deployment to the in-app setup instead of a guide.
+      const reason = isAccessMissing(c.req.raw, access)
+        ? { reason: 'access_not_set_up', setup: canSetUp(c, access) }
+        : {}
       return c.json({ error: 'unauthorized', ...reason }, 401)
     }
     c.set('user', user)
@@ -81,8 +105,13 @@ api.use('*', async (c, next) => {
 
   await next()
   // Attachments are immutable ciphertext and set their own private caching.
-  if (!c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'no-store')
+  // (a WebSocket upgrade response has immutable headers)
+  if (c.res.status !== 101 && !c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'no-store')
 })
+
+function tooMany(c: Context) {
+  return c.json(rateLimitedBody, 429, { 'Retry-After': String(RETRY_AFTER_S) })
+}
 
 function unauthorized(c: Ctx, error: string, message: string) {
   return c.json({ error, message }, 401, { 'WWW-Authenticate': 'Bearer realm="noteflare"' })
@@ -106,7 +135,23 @@ const sessionOnly = async (c: Ctx, next: Next) => {
 // ---------- User & vault ----------
 
 // This deployment's version and, unless disabled, the newest release on GitHub.
-api.get('/version', async (c) => c.json(await versionInfo(c.env, { force: c.req.query('refresh') === '1' })))
+api.get('/version', async (c) => {
+  const info = await versionInfo(c.env, { force: c.req.query('refresh') === '1' })
+  return c.json({ ...info, canUpdate: c.get('via') === 'session' && !!selfUpdateRepo(c.env) })
+})
+
+// "Update now": runs the update workflow in the deployment's own GitHub repository.
+// The GitHub token stays in the Worker; only the signed-in owner can start it.
+api.post('/update', sessionOnly, async (c) => {
+  if (!selfUpdateRepo(c.env)) return c.json({ error: 'not_configured', message: 'Set GITHUB_UPDATE_TOKEN and GITHUB_UPDATE_REPO first.' }, 404)
+  try {
+    await dispatchUpdate(c.env)
+    return c.json({ ok: true }, 202)
+  } catch (e) {
+    const status = e instanceof UpdateDispatchError ? e.status : 0
+    return c.json({ error: 'update_failed', message: `GitHub refused to start the update (${status || 'no answer'}). Check the token and repository.` }, 502)
+  }
+})
 
 api.get('/me', async (c) => {
   const row = await c.env.DB.prepare('SELECT 1 FROM vaults WHERE user_id = ?')
@@ -126,14 +171,9 @@ api.get('/vault', async (c) => {
     'SELECT kdf, wrapped_dek, recovery_dek, version FROM vaults WHERE user_id = ?',
   )
     .bind(c.get('user'))
-    .first<{ kdf: string; wrapped_dek: string; recovery_dek: string; version: number }>()
+    .first<VaultRow>()
   if (!row) return c.json({ error: 'not_found' }, 404)
-  return c.json<VaultRecord>({
-    kdf: JSON.parse(row.kdf),
-    wrappedDek: row.wrapped_dek,
-    recoveryDek: row.recovery_dek,
-    version: row.version,
-  })
+  return c.json<VaultRecord>({ ...toVault(row), passkeys: await listPasskeys(c.env.DB, c.get('user')) })
 })
 
 /** Create the vault (version = 0) or change the passphrase (version = current version). */
@@ -183,6 +223,87 @@ api.put('/vault', sessionOnly, async (c) => {
     .run()
   if (!res.meta.changes) return c.json({ error: 'conflict' }, 409)
   return c.json({ version: body.version + 1 })
+})
+
+// ---------- Passkeys ----------
+// Extra wrapped copies of the data key, one per passkey (WebAuthn PRF). The wrapping key
+// is derived in the browser from the passkey's PRF output; the server never sees it.
+
+interface PasskeyRow {
+  id: string
+  name: string
+  salt: string
+  wrapped_dek: string
+  created_at: number
+}
+
+const CREDENTIAL_ID_RE = /^[A-Za-z0-9_-]{16,1400}$/
+
+async function listPasskeys(db: D1Database, user: string): Promise<PasskeyRecord[]> {
+  try {
+    const { results } = await db
+      .prepare('SELECT id, name, salt, wrapped_dek, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at')
+      .bind(user)
+      .all<PasskeyRow>()
+    return (results ?? []).map((r) => ({ id: r.id, name: r.name, salt: r.salt, wrappedDek: r.wrapped_dek, createdAt: r.created_at }))
+  } catch {
+    return [] // migration not applied yet: no passkeys
+  }
+}
+
+api.post('/passkeys', sessionOnly, async (c) => {
+  const body = await c.req.json<Partial<PasskeyRecord>>().catch(() => null)
+  const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 64) : ''
+  if (
+    !body ||
+    typeof body.id !== 'string' ||
+    !CREDENTIAL_ID_RE.test(body.id) ||
+    !name ||
+    !isB64(body.salt, 64) ||
+    body.salt.length < 43 || // ≥ 32 bytes
+    !isB64(body.wrappedDek, 256)
+  ) {
+    return c.json({ error: 'bad_request' }, 400)
+  }
+  const user = c.get('user')
+  const count = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM passkeys WHERE user_id = ?').bind(user).first<{ n: number }>()
+  if ((count?.n ?? 0) >= MAX_PASSKEYS) {
+    return c.json({ error: 'too_many_passkeys', message: `Remove a passkey first (limit ${MAX_PASSKEYS}).` }, 409)
+  }
+  const rec: PasskeyRecord = { id: body.id, name, salt: body.salt, wrappedDek: body.wrappedDek, createdAt: Date.now() }
+  const res = await c.env.DB.prepare(
+    `INSERT INTO passkeys (user_id, id, name, salt, wrapped_dek, created_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, id) DO NOTHING`,
+  )
+    .bind(user, rec.id, rec.name, rec.salt, rec.wrappedDek, rec.createdAt)
+    .run()
+  if (!res.meta.changes) return c.json({ error: 'conflict' }, 409)
+  return c.json(rec, 201)
+})
+
+api.delete('/passkeys/:id', sessionOnly, async (c) => {
+  const res = await c.env.DB.prepare('DELETE FROM passkeys WHERE user_id = ? AND id = ?')
+    .bind(c.get('user'), c.req.param('id') ?? '')
+    .run()
+  return res.meta.changes ? c.body(null, 204) : c.json({ error: 'not_found' }, 404)
+})
+
+// ---------- Live sync ----------
+
+// WebSocket for the web app: the user's other open devices hear about changes (ids and versions only).
+api.get('/live', sessionOnly, async (c) => {
+  if (c.req.header('Upgrade')?.toLowerCase() !== 'websocket') return c.json({ error: 'upgrade_required' }, 426)
+  // Browsers send the cookie with cross-site socket upgrades: only our own pages may connect.
+  let originHost = ''
+  try {
+    originHost = new URL(c.req.header('Origin') ?? '').host
+  } catch {
+    // no or malformed Origin
+  }
+  if (!originHost || originHost !== new URL(c.req.url).host) return c.json({ error: 'forbidden' }, 403)
+  if (!c.env.LIVE) return c.json({ error: 'live_disabled' }, 501)
+  const stub = c.env.LIVE.get(c.env.LIVE.idFromName(c.get('user')))
+  return stub.fetch(new Request('https://live/connect', c.req.raw))
 })
 
 // ---------- Notes ----------
@@ -240,11 +361,14 @@ api.put('/notes/:id', needWrite, async (c) => {
           .bind(body.ciphertext, body.iv, ...flags, now, user, id, body.baseVersion)
           .run()
 
+  // A note moved to the trash stops being shared; restoring it doesn't bring its links back.
+  if (res.meta.changes && body.trashedAt !== null) await revokeNoteShares(c.env.DB, user, id)
   const row = await getNote(c.env.DB, user, id)
   if (!res.meta.changes) {
     // Conflict: return the current server copy so the client can resolve it.
     return row ? c.json({ error: 'conflict', current: toNote(row) }, 409) : c.json({ error: 'not_found' }, 404)
   }
+  notifyLive(c.env, c.executionCtx, user, [{ id, version: row!.version }])
   return c.json<EncryptedNote>(toNote(row!))
 })
 
@@ -283,14 +407,78 @@ api.post('/notes/batch', needWrite, async (c) => {
     if (r.meta.changes) out.created.push({ id: notes[i].id, version: 1, createdAt: now, updatedAt: now })
     else out.skipped.push(notes[i].id)
   })
+  notifyLive(c.env, c.executionCtx, user, out.created.map(({ id, version }) => ({ id, version })))
   return c.json(out)
 })
 
 /** Delete forever (only notes already in the trash). */
 api.delete('/notes/:id', needWrite, async (c) => {
+  const id = c.req.param('id') ?? ''
   const res = await c.env.DB.prepare(
     'DELETE FROM notes WHERE user_id = ? AND id = ? AND trashed_at IS NOT NULL',
   )
+    .bind(c.get('user'), id)
+    .run()
+  if (!res.meta.changes) return c.json({ error: 'not_found' }, 404)
+  await revokeNoteShares(c.env.DB, c.get('user'), id)
+  notifyLive(c.env, c.executionCtx, c.get('user'), [{ id, version: 0 }])
+  return c.body(null, 204)
+})
+
+// ---------- Shared links (web app only; the public side is /api/share/:id and /s/:id) ----------
+
+api.get('/shares', sessionOnly, async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, note_id, expires_at, created_at FROM shares
+     WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC`,
+  )
+    .bind(c.get('user'), Date.now())
+    .all<ShareRow>()
+  return c.json<ShareInfo[]>((results ?? []).map(toShareInfo))
+})
+
+api.post('/shares', sessionOnly, async (c) => {
+  const body = await c.req.json<CreateShareBody>().catch(() => null)
+  if (
+    !body ||
+    typeof body.id !== 'string' ||
+    !SHARE_ID_RE.test(body.id) ||
+    typeof body.noteId !== 'string' ||
+    !ID_RE.test(body.noteId) ||
+    !isB64(body.ciphertext, MAX_CIPHERTEXT) ||
+    !isB64(body.iv, 24) ||
+    !(SHARE_DAYS as readonly unknown[]).includes(body.days)
+  ) {
+    return c.json({ error: 'bad_request' }, 400)
+  }
+  const user = c.get('user')
+  const note = await getNote(c.env.DB, user, body.noteId)
+  if (!note || note.trashed_at !== null) return c.json({ error: 'not_found' }, 404)
+  const count = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM shares WHERE user_id = ?').bind(user).first<{ n: number }>()
+  if ((count?.n ?? 0) >= MAX_SHARES_PER_USER) {
+    return c.json({ error: 'too_many_shares', message: `Revoke a link first (limit ${MAX_SHARES_PER_USER}).` }, 409)
+  }
+  const now = Date.now()
+  const row: ShareRow = {
+    id: body.id,
+    note_id: body.noteId,
+    ciphertext: body.ciphertext,
+    iv: body.iv,
+    expires_at: body.days ? now + body.days * DAY_MS : null,
+    created_at: now,
+  }
+  const res = await c.env.DB.prepare(
+    `INSERT INTO shares (id, user_id, note_id, ciphertext, iv, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+  )
+    .bind(row.id, user, row.note_id, row.ciphertext, row.iv, row.expires_at, row.created_at)
+    .run()
+  if (!res.meta.changes) return c.json({ error: 'conflict' }, 409)
+  return c.json<ShareInfo>(toShareInfo(row), 201)
+})
+
+api.delete('/shares/:id', sessionOnly, async (c) => {
+  const res = await c.env.DB.prepare('DELETE FROM shares WHERE user_id = ? AND id = ?')
     .bind(c.get('user'), c.req.param('id') ?? '')
     .run()
   return res.meta.changes ? c.body(null, 204) : c.json({ error: 'not_found' }, 404)
@@ -299,7 +487,7 @@ api.delete('/notes/:id', needWrite, async (c) => {
 // ---------- API tokens (web app only) ----------
 
 // ---------- Attachments ----------
-// Encrypted images in R2, one object per attachment under the owner's own prefix.
+// Encrypted files in R2, one object per attachment under the owner's own prefix.
 // The server never sees what they are: the bytes and the file type are inside the ciphertext.
 
 const blobKey = (c: Ctx, id: string) => `${c.get('user')}/${id}`
@@ -345,6 +533,30 @@ api.delete('/blobs/:id', needWrite, async (c) => {
   if (!ID_RE.test(id)) return c.json({ error: 'invalid_id' }, 400)
   await bucket.delete(blobKey(c, id))
   return c.body(null, 204)
+})
+
+// ---------- Scheduled backups ----------
+// The daily cron saves each user's encrypted vault and notes (the file the app exports) in the same bucket.
+
+api.get('/backups', async (c) => {
+  const bucket = c.env.ATTACHMENTS
+  return c.json({ backups: bucket ? await listBackups(bucket, c.get('user')) : [] })
+})
+
+api.get('/backups/:date', async (c) => {
+  const bucket = c.env.ATTACHMENTS
+  if (!bucket) return noAttachments(c)
+  const date = c.req.param('date') ?? ''
+  if (!isBackupDate(date)) return c.json({ error: 'invalid_date' }, 400)
+  const object = await bucket.get(backupKey(c.get('user'), date))
+  if (!object) return c.json({ error: 'not_found' }, 404)
+  return new Response(object.body, {
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Disposition': `attachment; filename="noteflare-backup-${date}.json"`,
+      'Cache-Control': 'private, no-store',
+    },
+  })
 })
 
 api.get('/tokens', sessionOnly, async (c) => {
@@ -431,6 +643,70 @@ app.get('/api/v1/openapi.json', (c) => c.json(openApiSpec(new URL(c.req.url).ori
 // No version here: with a Bypass policy this is public, and a version helps target old deployments.
 app.get('/api/v1/health', (c) => c.json({ ok: true, api: 'v1' }))
 
+// ---------- In-app setup of Cloudflare Access (see worker/setup.ts) ----------
+// Public until it is done; it only accepts an API token from the account this deployment runs in.
+
+/**
+ * Access settings in effect: from wrangler.jsonc, or from D1 after the in-app setup.
+ * Local development (DEV_USER_EMAIL on localhost, Access unset) skips the D1 lookup.
+ */
+async function accessFor(c: Ctx): Promise<AccessEnv> {
+  const local = LOCAL_HOSTS.has(new URL(c.req.url).hostname)
+  if (local && c.env.DEV_USER_EMAIL && (isUnset(c.env.ACCESS_TEAM_DOMAIN) || isUnset(c.env.ACCESS_AUD))) {
+    return { ...c.env, ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '', ALLOWED_EMAILS: isUnset(c.env.ALLOWED_EMAILS) ? '' : c.env.ALLOWED_EMAILS }
+  }
+  return resolveAccess(c.env, d1Settings(c.env.DB))
+}
+
+function canSetUp(c: Ctx, access: AccessEnv) {
+  return needsSetup(access) && !LOCAL_HOSTS.has(new URL(c.req.url).hostname)
+}
+
+app.get('/api/setup', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const access = await accessFor(c)
+  if (!canSetUp(c, access)) return c.json({ needed: false })
+  return c.json({ needed: true, host: new URL(c.req.url).hostname, emails: access.ALLOWED_EMAILS ?? '', tokenUrl: TOKEN_URL })
+})
+
+app.post('/api/setup', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  if (await isRateLimited(c.env.SETUP_LIMITER, c.req.raw)) return tooMany(c)
+  if (!c.req.header('Content-Type')?.toLowerCase().startsWith('application/json')) {
+    return c.json({ error: 'unsupported_media_type' }, 415)
+  }
+  if (!canSetUp(c, await accessFor(c))) {
+    return c.json({ error: 'already_set_up', message: 'The login is already set up. Reload the page to sign in.' }, 409)
+  }
+  const body = await c.req.json<{ token?: unknown; emails?: unknown }>().catch(() => null)
+  if (typeof body?.token !== 'string' || typeof body?.emails !== 'string') {
+    return c.json({ error: 'bad_request', message: 'Send token and emails.' }, 400)
+  }
+  try {
+    const teamDomain = await runSetup(d1Settings(c.env.DB), new URL(c.req.url).hostname, body.token, body.emails)
+    return c.json({ ok: true, teamDomain })
+  } catch (e) {
+    if (e instanceof SetupError) return c.json({ error: e.code, message: e.message, detail: e.detail }, 400)
+    throw e
+  }
+})
+
+// ---------- Public shared links ----------
+// The only routes open to anyone: ciphertext of one shared note, and the page that decrypts it.
+// The key is in the link's #fragment, which never reaches this server.
+
+app.get('/api/share/:id', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const id = c.req.param('id')
+  const shared = SHARE_ID_RE.test(id) ? await publicShare(c.env.DB, id).catch(() => null) : null
+  return shared ? c.json(shared) : c.json({ error: 'not_found' }, 404)
+})
+
+app.get('/s/:id', (c) => {
+  const nonce = crypto.randomUUID().replace(/-/g, '')
+  return c.body(sharePage(nonce), 200, sharePageHeaders(nonce))
+})
+
 app.route('/api/v1', api)
 app.route('/api', api)
 app.all('/api/*', (c) => c.json({ error: 'not_found' }, 404))
@@ -442,19 +718,6 @@ app.onError((err, c) => {
 
 // ---------- helpers ----------
 
-interface NoteRow {
-  id: string
-  ciphertext: string
-  iv: string
-  pinned: number
-  archived: number
-  trashed_at: number | null
-  position: number
-  version: number
-  created_at: number
-  updated_at: number
-}
-
 function getNote(db: D1Database, user: string, id: string) {
   return db
     .prepare(
@@ -463,21 +726,6 @@ function getNote(db: D1Database, user: string, id: string) {
     )
     .bind(user, id)
     .first<NoteRow>()
-}
-
-function toNote(r: NoteRow): EncryptedNote {
-  return {
-    id: r.id,
-    ciphertext: r.ciphertext,
-    iv: r.iv,
-    pinned: !!r.pinned,
-    archived: !!r.archived,
-    trashedAt: r.trashed_at,
-    position: r.position,
-    version: r.version,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-  }
 }
 
 function isValidNoteBody(b: unknown): b is Omit<PutNoteBody, 'baseVersion'> & { baseVersion?: number } {
@@ -504,5 +752,7 @@ export default {
     await env.DB.prepare('DELETE FROM notes WHERE trashed_at IS NOT NULL AND trashed_at < ?')
       .bind(Date.now() - TRASH_TTL_MS)
       .run()
+    await purgeShares(env.DB).catch(() => {}) // the shares table may not exist yet
+    await runScheduledBackups(env)
   },
 } satisfies ExportedHandler<Env>

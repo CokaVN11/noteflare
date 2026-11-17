@@ -1,9 +1,11 @@
 import 'fake-indexeddb/auto'
+import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { BatchNoteItem, EncryptedNote, PutNoteBody } from '../shared/types'
 import { ApiError } from '../src/lib/api'
 import { decryptNote, encryptNote } from '../src/lib/crypto'
 import { emptyNote } from '../src/lib/noteModel'
+import { parseSimplenote } from '../src/lib/importSimplenote'
 import { createLocalStore, type LocalStore } from '../src/lib/sync/localStore'
 import { NoteSync, type SyncApi } from '../src/lib/sync/engine'
 
@@ -328,6 +330,73 @@ describe('offline-first sync', () => {
     await e.sync()
     expect(server.rows.size).toBe(3)
     expect(e.getSnapshot().status.pending).toBe(0)
+  })
+
+  it('trashes a batch of notes offline, sends them later, and restores them', async () => {
+    const e = newEngine()
+    await e.start()
+    const notes = ['a', 'b', 'c'].map((title) => ({ ...emptyNote(), title }))
+    for (const n of notes) e.upsert(n, { immediate: true })
+    await settle(e)
+
+    server.mode = 'offline'
+    for (const n of notes) e.update(n.id, { trashedAt: 1234 }, { immediate: true })
+    await settle(e)
+    expect([...e.getSnapshot().notes.values()].every((n) => n.trashedAt === 1234)).toBe(true)
+    expect([...server.rows.values()].every((r) => r.trashedAt === null)).toBe(true)
+
+    server.mode = 'up'
+    await e.sync()
+    await settle(e)
+    expect([...server.rows.values()].every((r) => r.trashedAt === 1234)).toBe(true)
+    expect(e.getSnapshot().status.pending).toBe(0)
+
+    for (const n of notes) e.update(n.id, { trashedAt: null }, { immediate: true })
+    await settle(e)
+    expect([...server.rows.values()].every((r) => r.trashedAt === null)).toBe(true)
+  })
+})
+
+describe('original dates of imported notes', () => {
+  it('keeps them encrypted, syncs them to another device and drops the edit date on the first edit', async () => {
+    const a = newEngine()
+    await a.start()
+    const parsed = [{
+      title: 'old', body: 'from 2019', color: 'default' as const, labels: [], pinned: false, archived: false,
+      modifiedAt: Date.UTC(2020, 0, 2), createdAt: Date.UTC(2019, 5, 1), sourcePath: 'old.md',
+    }]
+    expect(await a.importMany(parsed)).toMatchObject({ created: 1 })
+    const row = [...server.rows.values()][0]
+    // The server's clock (the sync cursor) is kept, and the dates are not in plaintext.
+    expect(row.updatedAt).not.toBe(Date.UTC(2020, 0, 2))
+    expect(JSON.stringify(row)).not.toContain(String(Date.UTC(2019, 5, 1)))
+
+    const b = newEngine()
+    await b.start()
+    await b.sync()
+    const got = [...b.getSnapshot().notes.values()][0]
+    expect(got).toMatchObject({ title: 'old', importedCreatedAt: Date.UTC(2019, 5, 1), importedUpdatedAt: Date.UTC(2020, 0, 2) })
+
+    b.update(got.id, { position: 5 }, { immediate: true })
+    expect(b.getSnapshot().notes.get(got.id)?.importedUpdatedAt).toBe(Date.UTC(2020, 0, 2))
+    b.update(got.id, { body: 'edited' }, { immediate: true })
+    await settle(b)
+    expect(b.getSnapshot().notes.get(got.id)?.importedCreatedAt).toBe(Date.UTC(2019, 5, 1))
+    expect(b.getSnapshot().notes.get(got.id)?.importedUpdatedAt).toBeUndefined()
+    await a.sync()
+    expect(a.getSnapshot().notes.get(got.id)?.body).toBe('edited')
+    expect(a.getSnapshot().notes.get(got.id)?.importedUpdatedAt).toBeUndefined()
+  })
+})
+
+describe('re-importing an export', () => {
+  it('adds nothing the second time', async () => {
+    const e = newEngine()
+    await e.start()
+    const raw = readFileSync(new URL('./fixtures/simplenote.json', import.meta.url), 'utf8')
+    const parsed = parseSimplenote('notes.json', raw)!
+    expect(await e.importMany(parsed)).toMatchObject({ created: 2, duplicates: 0 })
+    expect(await e.importMany(parseSimplenote('notes.json', raw)!)).toMatchObject({ created: 0, queued: 0, duplicates: 2 })
   })
 })
 

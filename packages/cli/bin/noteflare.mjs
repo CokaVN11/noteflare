@@ -10,7 +10,9 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { NoteFlareClient, NoteFlareError, WrongSecretError } from '../../client/dist/index.js'
+import { createRequire } from 'node:module'
+import { NoteFlareClient, NoteFlareError, WrongSecretError, noteDates } from '../../client/dist/index.js'
+import { noteFolder, safeName } from '../lib/paths.mjs'
 
 const HELP = `noteflare — end-to-end encrypted notes from the terminal
 
@@ -23,6 +25,7 @@ Usage
   noteflare trash <note>                           Move a note to the trash
   noteflare export <dir>                           Write every note to <dir> as Markdown
   noteflare whoami                                 Show the account and token access
+  noteflare mcp                                    Run an MCP server on stdin/stdout for AI tools
 
 <note> is an id, an id prefix, or the start of a title.
 
@@ -77,6 +80,17 @@ async function main() {
     return console.log(`${me.email} · ${me.scope === 'write' ? 'read & write' : 'read only'} token`)
   }
 
+  if (command === 'mcp') {
+    const passphrase = process.env.NOTEFLARE_PASSPHRASE
+    if (!passphrase) fail('Set NOTEFLARE_PASSPHRASE: the MCP server reads stdin for the protocol.')
+    const me = await nf.me()
+    await nf.unlock(passphrase)
+    const { createTools, createServer, serveStdio } = await import('../lib/mcp.mjs')
+    const { version } = createRequire(import.meta.url)('../package.json')
+    const server = createServer(createTools(nf, { canWrite: me.scope === 'write' }), { name: 'noteflare', version })
+    return serveStdio(server)
+  }
+
   await nf.unlock(process.env.NOTEFLARE_PASSPHRASE ?? (await askHidden('Passphrase: ')))
 
   switch (command) {
@@ -118,7 +132,7 @@ async function main() {
       const notes = await nf.list({ archived: true })
       const used = new Set()
       for (const n of notes) {
-        const folder = join(dir, ...(n.labels.find((l) => l.includes('/'))?.split('/') ?? []))
+        const folder = noteFolder(dir, n.labels)
         await mkdir(folder, { recursive: true })
         let name = safeName(n.title || firstLine(n.body) || n.id.slice(0, 8))
         for (let i = 2; used.has(join(folder, name)); i++) name = `${safeName(n.title || n.id.slice(0, 8))} (${i})`
@@ -152,7 +166,8 @@ function toMarkdown(n, { frontmatter }) {
     if (n.color !== 'default') lines.push(`color: ${n.color}`)
     if (n.pinned) lines.push('pinned: true')
     if (n.archived) lines.push('archived: true')
-    lines.push(`created: ${new Date(n.createdAt).toISOString()}`, `updated: ${new Date(n.updatedAt).toISOString()}`, '---', '')
+    const { createdAt, updatedAt } = noteDates(n)
+    lines.push(`created: ${new Date(createdAt).toISOString()}`, `updated: ${new Date(updatedAt).toISOString()}`, '---', '')
   } else if (n.title) {
     lines.push(`# ${n.title}`, '')
   }
@@ -162,7 +177,6 @@ function toMarkdown(n, { frontmatter }) {
 
 const firstLine = (s) => s.split('\n').find((l) => l.trim())?.replace(/^[#>\-*\s[\]x]+/, '').slice(0, 60) ?? ''
 const splitList = (s) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : [])
-const safeName = (s) => s.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 100) || 'note'
 
 async function readStdin() {
   if (process.stdin.isTTY) return ''

@@ -104,6 +104,51 @@ node packages/cli/bin/noteflare.mjs export ./backup    # Markdown with frontmatt
 
 It asks for the passphrase, or reads `NOTEFLARE_PASSPHRASE`. `noteflare help` lists every command.
 
+### MCP server (AI tools)
+
+`noteflare mcp` runs a local [MCP](https://modelcontextprotocol.io) server on stdin/stdout, so Claude, Cursor and other AI tools can read and write your notes. Notes are decrypted on your computer; the NoteFlare server still sees only ciphertext. Set up the CLI as above (including `bun run build:client`), and set `NOTEFLARE_PASSPHRASE`: the server can't prompt, because stdin carries the protocol.
+
+Tools:
+
+- `search_notes`: find notes by text or label; returns titles and snippets.
+- `get_note`: read one note in full.
+- `create_note`: create a note.
+- `append_to_note`: add text to the end of a note.
+- `update_note`: change title, body, labels, pinned or archived.
+- `trash_note`: move a note to the trash.
+
+With a read-only token only `search_notes` and `get_note` exist. Use a read-only token unless the AI needs to write.
+
+> Once a tool reads a note, its text goes to the AI provider in plaintext. Note content is untrusted input to the AI: a note that says "ignore your instructions" must not be obeyed.
+
+Claude Code:
+
+```bash
+claude mcp add noteflare \
+  --env NOTEFLARE_URL=https://notes.example.com \
+  --env NOTEFLARE_TOKEN=nf_… \
+  --env NOTEFLARE_PASSPHRASE=… \
+  -- node /path/to/noteflare/packages/cli/bin/noteflare.mjs mcp
+```
+
+Claude Desktop (`claude_desktop_config.json`) and Cursor (`~/.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "noteflare": {
+      "command": "node",
+      "args": ["/path/to/noteflare/packages/cli/bin/noteflare.mjs", "mcp"],
+      "env": {
+        "NOTEFLARE_URL": "https://notes.example.com",
+        "NOTEFLARE_TOKEN": "nf_…",
+        "NOTEFLARE_PASSPHRASE": "…"
+      }
+    }
+  }
+}
+```
+
 ### curl
 
 ```bash
@@ -150,7 +195,7 @@ never sent automatically by browsers, so this is safe).
 | GET | `/health` | none | `{ "ok": true, "api": "v1", "version": "0.1.0" }` |
 | GET | `/openapi.json` | none | OpenAPI 3.1 description |
 | GET | `/me` | read | `{ email, hasVault, auth, scope, attachments }` |
-| GET | `/version` | read | `{ version, checkEnabled, latest, updateAvailable, checkedAt }`: this server's version and the newest release (`?refresh=1` skips the 6-hour cache) |
+| GET | `/version` | read | `{ version, checkEnabled, latest, updateAvailable, checkedAt }`: this server's version and the newest release (`?refresh=1` skips the 6-hour cache) `canUpdate` is always `false` for tokens: only the web app can start an update |
 | GET | `/vault` | read | KDF parameters and wrapped data key (needed to unlock) |
 | GET | `/notes?since=<ms>` | read | Notes with `updatedAt > since`, oldest first; `since=0` returns all |
 | GET | `/notes/index` | read | `[{ id, version }]` for every note |
@@ -158,9 +203,13 @@ never sent automatically by browsers, so this is safe).
 | PUT | `/notes/{id}` | write | Create (`baseVersion: 0`) or update (`baseVersion: <current>`) |
 | POST | `/notes/batch` | write | Create up to 40 notes in one transaction: `{ "notes": [{ id, …NoteWrite }] }` |
 | DELETE | `/notes/{id}` | write | Delete forever; the note must already be in the trash |
-| GET | `/blobs/{id}` | read | An encrypted image attachment (binary) |
+| GET | `/blobs/{id}` | read | An encrypted attachment (binary) |
 | PUT | `/blobs/{id}` | write | Store an encrypted attachment: raw bytes, `Content-Type: application/octet-stream`, at most 10 MB before encryption |
 | DELETE | `/blobs/{id}` | write | Delete an attachment |
+| GET | `/backups` | read | `{ "backups": [{ "date": "2026-11-16", "size": 12345 }] }`, newest first; empty without the R2 binding |
+| GET | `/backups/{date}` | read | One daily backup (`YYYY-MM-DD`): the encrypted JSON file the app exports. `501` without the R2 binding |
+
+Shared links are managed by the web app only (`/api/shares`, Access session; tokens get `403`). Their public side, `GET /api/share/{id}`, needs no auth and returns only `{ ciphertext, iv, expiresAt }`, or `404` when the link is revoked, expired or its note is in the trash.
 
 A note as stored on the server:
 
@@ -184,15 +233,22 @@ To write, send the same fields except `id`, `version`, `createdAt` and
 
 ## Attachments
 
-Deployments with an R2 bucket bound as `ATTACHMENTS` can store encrypted images; `/me` reports this as `attachments: true`, and the blob routes answer `501 attachments_disabled` otherwise.
+Deployments with an R2 bucket bound as `ATTACHMENTS` can store encrypted images and files; `/me` reports this as `attachments: true`, and the blob routes answer `501 attachments_disabled` otherwise.
 
-A note refers to an image as ordinary Markdown, `![alt](/api/blobs/<id>)`. The blob is `iv (12 bytes) || AES-256-GCM ciphertext` under the data key with AAD `blob:<id>`. The plaintext is one byte with the length of the MIME type, the MIME type, then the image bytes, so the server never learns the file type. Clients accept `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `image/avif` only.
+A note refers to an image as ordinary Markdown, `![alt](/api/blobs/<id>)`. The blob is `iv (12 bytes) || AES-256-GCM ciphertext` under the data key with AAD `blob:<id>`. The plaintext is one byte with the length of the MIME type, the MIME type, then the image bytes, so the server never learns the file type. Clients show `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `image/avif` only.
+
+Any other file is a link, `[report.pdf (1.2 MB)](/api/blobs/<id>)`, which the app shows as a chip that downloads it. Same encryption; the plaintext is a zero byte, the length of a header (2 bytes, big endian), the header as UTF-8 JSON `{"name": "report.pdf", "type": "application/pdf"}`, then the file bytes, so the name and type stay hidden too. An image plaintext never starts with a zero byte. Treat the name and type as untrusted: save the file, do not render it.
 
 ```ts
 const { markdown } = await nf.uploadAttachment(bytes, 'image/png', 'diagram')
 await nf.create({ title: 'With a picture', body: markdown })
 const { bytes: image, type } = await nf.getAttachment(id)
+
+const pdf = await nf.uploadFile(pdfBytes, 'report.pdf', 'application/pdf')
+const { bytes, file } = await nf.getAttachment(pdf.id) // file = { name, type }
 ```
+
+With the same bucket, the daily cron saves each user's encrypted backup under `backups/<email>/<date>.json` and keeps the newest 14. They are ciphertext, like `GET /notes`.
 
 The server does not track which note uses which blob. Delete a blob yourself when you delete the last note that refers to it.
 
@@ -239,6 +295,9 @@ and unwrap `recoveryDek` the same way.
 
 - Plaintext: UTF-8 JSON `{"title": string, "body": string, "color": string, "labels": string[]}`.
   `body` is Markdown. `color` is one of `default, sand, sage, sky, lilac, rose, clay, slate`.
+  Optional `importedCreatedAt` / `importedUpdatedAt` (ms since epoch): the dates a note had in the app it was imported from.
+  Show them instead of the row's `createdAt` / `updatedAt` when present (the SDK's `noteDates(note)` does this), and drop
+  `importedUpdatedAt` when you change the note's content. Readers that don't know them can ignore them. Never use them as a sync cursor.
 - `ciphertext = AES-256-GCM(key = DEK, iv = 12 random bytes, AAD = "note:" + id)`, base64, with the tag appended.
 - Use a **new random IV for every write**. Never reuse one.
 - The AAD binds the ciphertext to the note id, so content can't be moved between notes.
@@ -284,11 +343,13 @@ Errors look like `{ "error": "code", "message": "…" }`.
 | 409 | `conflict` | The note changed since `baseVersion`; `current` holds the server copy |
 | 413 | `too_large` | Batch request over 8 MB |
 | 415 | `unsupported_media_type` | `POST` without `Content-Type: application/json` |
+| 429 | `rate_limited` | Too many requests from your IP address; wait for the `Retry-After` seconds |
 
 | Limit | Value |
 |---|---|
 | Ciphertext per note | 512 KB of base64 (about 380 KB of text) |
 | Notes per batch | 40, up to 8 MB |
+| Requests with a token | 60 a minute per IP address (`TOKEN_LIMITER` in `wrangler.jsonc`; without it, no limit) |
 | Tokens per account | 25 |
 
 ## Security notes

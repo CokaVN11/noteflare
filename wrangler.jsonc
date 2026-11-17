@@ -14,7 +14,7 @@
   "assets": {
     "directory": "./dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*", "/s/*"]
   },
 
   "d1_databases": [
@@ -27,16 +27,28 @@
     }
   ],
 
-  // Optional: encrypted image attachments. Uncomment to let notes carry images; the
+  // Optional: encrypted attachments. Uncomment to let notes carry images and files; the
   // first deploy creates the bucket. R2 must be enabled on your Cloudflare account
   // (free for the first 10 GB, but it asks for a payment method), which is why it is off by default.
   // "r2_buckets": [{ "binding": "ATTACHMENTS", "bucket_name": "noteflare-attachments" }],
 
+  // Live sync: tells your other open devices to pull right after a change (only note ids and versions).
+  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "LiveSync" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveSync"] }],
+
+  // Per-IP limits against guessing: requests with an API token (60 a minute) and the
+  // first-run setup (10 a minute). Free; remove a block to turn that limit off.
+  "ratelimits": [
+    { "name": "TOKEN_LIMITER", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } },
+    { "name": "SETUP_LIMITER", "namespace_id": "1002", "simple": { "limit": 10, "period": 60 } }
+  ],
+
   "vars": {
-    // e.g. https://your-team.cloudflareaccess.com
-    "ACCESS_TEAM_DOMAIN": "",
-    // The Access application's "Application Audience (AUD) Tag"
-    "ACCESS_AUD": "",
+    // Leave both as "todo": NoteFlare sets up Cloudflare Access itself on first open and keeps
+    // the values in D1. To set them by hand instead: your team address
+    // (https://your-team.cloudflareaccess.com) and the Access application's AUD tag.
+    "ACCESS_TEAM_DOMAIN": "todo",
+    "ACCESS_AUD": "todo",
     // Optional second lock on top of the Access policy: emails or "@domain", comma-separated.
     "ALLOWED_EMAILS": "",
     // Where to look for new releases ("owner/repo"). Use your fork, or "off" to disable.

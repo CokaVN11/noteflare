@@ -13,9 +13,11 @@ flowchart LR
   subgraph Cloudflare
     Access[Cloudflare Access] --> Worker[Worker · Hono]
     Worker --> D1[(D1 SQLite)]
+    Worker -- "id + version" --> Live[LiveSync<br/>Durable Object]
     Cron[Cron trigger] --> Worker
   end
   Sync -- "/api (Access session)" --> Access
+  Sync <-. "WebSocket /api/live" .-> Live
   CLI[CLI / SDK / other apps] -- "/api/v1 (Bearer token)" --> Access
 ```
 
@@ -25,8 +27,10 @@ flowchart LR
 | --- | --- |
 | `worker/index.ts` | The Worker: API routes, auth middleware, static assets, daily trash purge |
 | `worker/auth.ts` | Verifies the Cloudflare Access JWT (signature, issuer, audience) |
+| `worker/setup.ts` | First-run setup: creates the Access login with the owner's API token and keeps its settings in D1 |
 | `worker/tokens.ts` | Personal access tokens: generate, hash, verify |
 | `worker/openapi.ts` | OpenAPI 3.1 description served at `/api/v1/openapi.json` |
+| `worker/live.ts`, `worker/liveObject.ts` | Live sync: `notifyLive` builds the message, `LiveSync` is the Durable Object that holds a user's WebSockets |
 | `worker/updates.ts` | Checks GitHub for a newer release (cached, can be turned off) |
 | `shared/release.ts` | Version comparison and changelog parsing, shared by the Worker, the app and the release scripts |
 | `scripts/` | `release.mjs` cuts a version; `release-notes.mjs` prints one version's notes; `update-from-upstream.sh` updates a deployed copy, keeping its settings |
@@ -35,27 +39,29 @@ flowchart LR
 | `packages/cli/` | `noteflare` command-line tool built on the SDK |
 | `shared/types.ts` | Re-exports the wire types for the app and the Worker |
 | `src/lib/vault.tsx` | Vault state: set up, unlock, lock, recovery, change passphrase |
-| `src/lib/sync/` | Offline-first sync: `engine.ts` (NoteSync), `localStore.ts` (IndexedDB), `merge.ts` |
+| `src/lib/sync/` | Offline-first sync: `engine.ts` (NoteSync), `localStore.ts` (IndexedDB), `merge.ts`, `live.ts` (WebSocket to `/api/live`) |
 | `src/lib/notes.ts` | React hook that connects the UI to NoteSync |
-| `src/lib/importMarkdown.ts`, `importKeep.ts` | Turn dropped folders and files (Markdown, Google Keep exports) into notes |
+| `src/lib/importMarkdown.ts`, `importKeep.ts`, `importEvernote.ts`, `importSimplenote.ts`, `importStandardNotes.ts` | Turn dropped folders and files (Markdown, Google Keep, Evernote, Simplenote, Standard Notes exports) into notes |
 | `src/lib/exportNotes.ts`, `zip.ts` | Markdown export, encrypted backup and restore |
-| `src/lib/attachments.tsx` | Encrypted image attachments: upload, decrypt, render |
+| `src/lib/attachments.tsx` | Encrypted attachments (images and files): upload, decrypt, render, download |
 | `src/lib/highlight.ts` | Languages bundled for code highlighting |
 | `src/lib/reorder.ts` | Positions for drag-and-drop ordering |
 | `src/sw/sw.js` | Service worker; the Vite plugin in `vite.config.ts` fills in its precache list |
 | `src/components/` | UI, built on shadcn/ui and Tailwind |
-| `src/i18n/` | English (source of truth) and Vietnamese messages |
+| `src/i18n/` | English (source of truth), Vietnamese, Spanish, French, German and Portuguese (Brazil) messages |
 | `tests/` | Vitest suites for crypto, auth, sync, merge, import and tokens |
 
 ## Data model
 
-D1 holds three tables.
+D1 holds the data in these tables (plus `settings` for the app's own setup).
 
 - **`vaults`**, one row per user: Argon2id salt and parameters, the data key wrapped by the passphrase key, and the data key wrapped by the recovery key.
 - **`notes`**, keyed by user and note id: `ciphertext` and `iv`, plus the plaintext fields the server needs to sort and filter (`pinned`, `archived`, `trashed_at`, `position`), a `version` counter and timestamps.
+- **`passkeys`**: per user, the credential id, a name, the PRF salt and one more wrapped copy of the data key.
+- **`shares`**: read-only links to one note. Per link: a random id, the note id, the snapshot's `ciphertext` and `iv`, an expiry and a timestamp. The snapshot is `{ title, body }` encrypted with AES-256-GCM under a fresh key per link (additional data `share:<id>`); the key exists only in the link's `#fragment`.
 - **`api_tokens`**: token name, scope, prefix, SHA-256 hash, expiry and last use. The token itself is never stored.
 
-Inside a note's ciphertext is JSON: `{ title, body, color, labels }`. See [SECURITY.md](../SECURITY.md) for exactly what is and isn't visible to the server.
+Inside a note's ciphertext is JSON: `{ title, body, color, labels }`, plus `importedCreatedAt` / `importedUpdatedAt` for imported notes (their original dates; the row's `updated_at` stays the server's clock, because it is the sync cursor). See [SECURITY.md](../SECURITY.md) for exactly what is and isn't visible to the server.
 
 ## Keys
 
@@ -66,6 +72,8 @@ Inside a note's ciphertext is JSON: `{ title, body, color, labels }`. See [SECUR
 
 Changing the passphrase re-wraps the DEK; notes aren't touched.
 
+A passkey adds one more wrap (`src/lib/passkeys.ts`): after the passphrase unlocks an extractable DEK, the browser creates a passkey with the WebAuthn PRF extension, derives a key from its PRF output with HKDF, wraps the DEK and saves it with `POST /api/passkeys`. `GET /api/vault` returns the passkeys with the vault, so the device copy unlocks offline too. `DELETE /api/passkeys/:id` removes one. Both are session-only and not part of `/api/v1`'s public contract.
+
 ## Requests and auth
 
 The same API is mounted twice:
@@ -74,6 +82,8 @@ The same API is mounted twice:
 - **`/api/v1`** is for everything else. It accepts only `Authorization: Bearer nf_…` tokens, never cookies, and allows any origin (CORS `*`). Tokens can't change the vault or manage tokens.
 
 POST requests must be `application/json`, which blocks simple cross-site form posts. Every API response is `Cache-Control: no-store`.
+
+Shared links are the only public routes: `GET /s/<id>` serves a self-contained page (inline script and style under a nonce CSP, no app code) that fetches `GET /api/share/<id>` and decrypts it with the key from the fragment. The web app manages links through `/api/shares` (session only). A link stops working when revoked, expired, or when its note is trashed or deleted.
 
 In production Cloudflare Access sits in front of the whole Worker. For `/api/v1` you either add a Bypass policy (the token is then the only gate) or use Access service tokens; the README covers both.
 
@@ -90,6 +100,8 @@ The web app is offline-first. The UI reads and writes IndexedDB; NoteSync moves 
 
 **Pulling.** The engine asks for notes changed since the last pull (with a 2-second overlap for clock skew) and reconciles deletions against `/notes/index`.
 
+**Live updates.** The app opens a WebSocket to `/api/live` (session only, same origin only). It is served by `LiveSync`, a Durable Object with one instance per user, so a socket only hears about its owner's notes. After each successful write the Worker sends `{ id, version }` pairs (version 0 = deleted), never content or titles; the app then runs a normal pull. If the socket is down or the `LIVE` binding is missing, polling and the visibility check still sync.
+
 **Retrying.** Failed pushes retry every 5 seconds and when the tab becomes visible again. Nothing is lost while offline: the outbox lives in IndexedDB.
 
 The SDK's `save()` uses the same merge, so a script and the web app can edit one note safely.
@@ -104,13 +116,14 @@ The manifest declares a `share_target` (GET, so shares pass through Cloudflare A
 
 ## Scheduled work
 
-A daily cron trigger deletes notes that have been in the trash for more than 30 days.
+A daily cron trigger deletes notes that have been in the trash for more than 30 days. With the `ATTACHMENTS` R2 binding, it then writes each user's encrypted backup (`worker/backups.ts`, the same file the app exports) to `backups/<email>/<date>.json` and keeps the newest 14. It also deletes expired shared links and links whose note no longer exists.
 
 ## Versions and updates
 
 - The version lives in `package.json`; `shared/version.ts` imports it into both the Worker and the app.
 - `GET /api/version` returns this version and the latest GitHub release of `UPDATE_CHECK_REPO` (default `homielab/noteflare`, `"off"` to disable). Only the Worker contacts GitHub, with no user data, cached for 6 hours in memory and Cloudflare's cache. `?refresh=1` skips the cache at most once a minute.
 - `CHANGELOG.md` is bundled into the app (`src/lib/updates.ts`) and parsed by `shared/release.ts`, which the release scripts share. After an update, the app compares the version with the one this browser last ran and offers the new release notes.
+- "Update now": with the secrets `GITHUB_UPDATE_TOKEN` and `GITHUB_UPDATE_REPO`, `GET /api/version` reports `canUpdate` to web-app sessions and `POST /api/update` (session only) asks GitHub to run `.github/workflows/update.yml` on the repository's default branch (`worker/updates.ts`). The token never leaves the Worker.
 - `bun run release` cuts a version from the changelog; the Release workflow publishes the tag as a GitHub release.
 
 ## Design choices

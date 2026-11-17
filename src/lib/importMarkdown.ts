@@ -3,6 +3,7 @@
  * Everything is read and parsed in the browser; only ciphertext is uploaded.
  */
 import { NOTE_COLORS, type NoteColor, type NotePayload } from './crypto'
+import { readZip } from './zip'
 
 export interface SourceFile {
   /** Relative path, e.g. "Vault/Work/plan.md". */
@@ -13,8 +14,10 @@ export interface SourceFile {
 export interface ParsedNote extends NotePayload {
   pinned: boolean
   archived: boolean
-  /** Used for ordering: most recently modified files first. */
+  /** Original last edit: orders the list and is shown until the note is edited. */
   modifiedAt: number
+  /** Original creation date, when the source has one. */
+  createdAt?: number
   sourcePath: string
 }
 
@@ -22,6 +25,8 @@ const MD_EXT = /\.(md|markdown|mdown|mkd)$/i
 /** Tool/system folders common in Obsidian vaults, git repos… */
 const SKIP_DIR = /^(\.git|\.obsidian|\.trash|\.github|node_modules|__MACOSX)$/i
 export const MAX_IMPORT_CHARS = 350_000 // fits the API's 512 KB ciphertext limit
+/** A whole-account export file (Evernote, Simplenote, Standard Notes) can hold thousands of notes. */
+export const MAX_EXPORT_BYTES = 100 * 1024 * 1024
 const MAX_LABEL = 40
 
 const inSkippedDir = (path: string) => path.split('/').some((seg) => SKIP_DIR.test(seg) || seg.startsWith('._'))
@@ -29,7 +34,38 @@ const inSkippedDir = (path: string) => path.split('/').some((seg) => SKIP_DIR.te
 export const isMarkdownPath = (path: string) => MD_EXT.test(path) && !inSkippedDir(path)
 /** Google Keep (Takeout) writes one .json file per note; see importKeep.ts. */
 export const isKeepPath = (path: string) => /\.json$/i.test(path) && !inSkippedDir(path)
-export const isImportablePath = (path: string) => isMarkdownPath(path) || isKeepPath(path)
+/** Evernote export (one file, many notes); see importEvernote.ts. */
+export const isEnexPath = (path: string) => /\.enex$/i.test(path) && !inSkippedDir(path)
+/**
+ * A .txt that may hold a JSON export: Standard Notes names its decrypted backup
+ * "Standard Notes Backup and Import File.txt". Inside a .zip every .txt is tried.
+ */
+export const isTextExportPath = (path: string, inZip = false) =>
+  /\.txt$/i.test(path) && (inZip || /standard notes/i.test(path.split('/').pop()!)) && !inSkippedDir(path)
+/** An export packed as a .zip (Standard Notes, Simplenote, Google Takeout…): unpacked in the browser. */
+export const isZipPath = (path: string) => /\.zip$/i.test(path) && !inSkippedDir(path)
+export const isImportablePath = (path: string) =>
+  isMarkdownPath(path) || isKeepPath(path) || isEnexPath(path) || isTextExportPath(path) || isZipPath(path)
+
+/**
+ * Replace each .zip with the importable files inside it ("Backup.zip/notes.json"). A zip over
+ * MAX_EXPORT_BYTES is kept as is, so the caller counts it as too large.
+ */
+export async function expandZips(files: SourceFile[]): Promise<SourceFile[]> {
+  const out: SourceFile[] = []
+  for (const f of files) {
+    if (!isZipPath(f.path) || f.file.size > MAX_EXPORT_BYTES) {
+      out.push(f)
+      continue
+    }
+    const want = (name: string) => !isZipPath(name) && (isMarkdownPath(name) || isKeepPath(name) || isEnexPath(name) || isTextExportPath(name, true))
+    for (const e of await readZip(new Uint8Array(await f.file.arrayBuffer()), want, MAX_EXPORT_BYTES)) {
+      const path = `${f.path}/${e.name}`
+      out.push({ path, file: new File([e.data], path.split('/').pop()!, { lastModified: e.modifiedAt }) })
+    }
+  }
+  return out
+}
 
 // ------------------------------------------------------------- collecting files
 
@@ -79,7 +115,7 @@ async function walk(entry: FileSystemEntry, out: SourceFile[]): Promise<void> {
 
 /**
  * Turn a Markdown file into a note:
- * - YAML frontmatter: `title`, `tags`/`labels`, `color`, `pinned`, `archived` (the rest is dropped)
+ * - YAML frontmatter: `title`, `tags`/`labels`, `color`, `pinned`, `archived`, `created`/`date`, `updated`/`modified` (the rest is dropped)
  * - title: frontmatter → first `# Heading` → file name
  * - labels: tags + the file's folder (relative to the dropped folder)
  */
@@ -124,7 +160,9 @@ export function parseMarkdown(path: string, raw: string, modifiedAt = Date.now()
     labels: [...labels],
     pinned: isTrue(meta.pinned),
     archived: isTrue(meta.archived),
-    modifiedAt,
+    // Our own export writes `created` / `updated`; other apps often write `date`.
+    modifiedAt: metaDate(meta.updated) ?? metaDate(meta.modified) ?? modifiedAt,
+    createdAt: metaDate(meta.created) ?? metaDate(meta.date),
     sourcePath: path,
   }
 }
@@ -136,6 +174,12 @@ function folderLabel(folder: string): string {
   let label = parts[parts.length - 1].slice(0, MAX_LABEL)
   for (let i = parts.length - 2; i >= 0 && `${parts[i]}/${label}`.length <= MAX_LABEL; i--) label = `${parts[i]}/${label}`
   return label
+}
+
+/** A frontmatter date (ISO or other `Date.parse` text) in ms, or undefined. */
+function metaDate(v: string | string[] | undefined): number | undefined {
+  const ts = typeof v === 'string' ? Date.parse(v.replace(/^["']|["']$/g, '')) : NaN
+  return Number.isFinite(ts) ? ts : undefined
 }
 
 /** Minimal YAML: `key: value`, `key: [a, b]` and `- item` lists. */
@@ -180,6 +224,9 @@ function unquote(s: string): string {
   return v.replace(/^(['"])(.*)\1$/, '$2')
 }
 const isTrue = (v: unknown) => typeof v === 'string' && /^(true|yes|1)$/i.test(v)
+
+/** A usable date in ms, or undefined. */
+export const validDate = (ts: number) => (Number.isFinite(ts) && ts > 0 ? ts : undefined)
 
 /** Duplicate key: same title + body counts as already imported. */
 export const dedupeKey = (n: Pick<NotePayload, 'title' | 'body'>) => `${n.title.trim()}\u0000${n.body.trim()}`

@@ -4,6 +4,48 @@ All notable changes to NoteFlare are recorded here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-17
+
+### Changed
+
+- Imported notes keep their original dates from Standard Notes, Evernote, Simplenote, Google Keep or Markdown files. A note shows when it was last edited there until you edit it here, and exports keep those dates.
+
+### Fixed
+
+- Importing a Standard Notes backup works with the .zip file Standard Notes downloads. Before, the file couldn't be picked and a dropped zip was ignored. Other exports packed as a .zip, such as Simplenote's, now import too.
+
+## [0.5.0] - 2026-11-16
+
+### Added
+
+- Attach any file to a note, not only images: a PDF, a spreadsheet, a zip. It is encrypted on your device like everything else and shows as a chip with its name and size; click it to download the file. Needs the optional attachment storage, up to 10 MB per file.
+- Select several notes, or everything in the current view, and move them to the trash in one go. They stay in the trash for 30 days, so you can restore them.
+
+### Changed
+
+- Security improvements to exporting notes.
+
+## [0.4.0] - 2026-11-16
+
+### Added
+
+- Update NoteFlare from the app: after a one-time setup, **Update now** in About and updates installs the new version for you.
+- Scripts and apps using an API token can make up to 60 requests a minute; past that they are asked to wait a minute.
+- Share a note with anyone by link: they read it without signing in, and the server can't. Links can expire, and you can revoke them.
+- Unlock with Face ID, Touch ID, Windows Hello or a security key: add a passkey from the Account menu; your passphrase keeps working.
+- Import your notes from Evernote, Simplenote and Standard Notes: drop the export file and every note arrives encrypted.
+- NoteFlare now speaks Spanish, French, German and Brazilian Portuguese, and picks your browser's language the first time.
+- Changes appear on your other open devices right away, without waiting or reloading.
+- With image storage turned on, NoteFlare saves an encrypted backup every day and keeps the last 14; restore one from Export and backup.
+- Deploy with an AI coding agent: paste the prompt from the README into Claude Code, Codex or a similar tool.
+- Let Claude, Cursor and other AI tools read and write your notes through the CLI's MCP server; notes are decrypted on your computer.
+
+## [0.3.0] - 2026-11-15
+
+### Added
+
+- A new deployment now sets up its own Cloudflare login: paste a Cloudflare API token on the first screen instead of configuring Zero Trust and editing files.
+
 ## [0.2.0] - 2026-11-15
 
 ### Changed
@@ -83,6 +125,10 @@ First public release.
 - One-click Deploy to Cloudflare button; D1 is created automatically.
 - Runs on the Workers and D1 free tiers.
 
-[Unreleased]: https://github.com/homielab/noteflare/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/homielab/noteflare/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/homielab/noteflare/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/homielab/noteflare/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/homielab/noteflare/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/homielab/noteflare/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/homielab/noteflare/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/homielab/noteflare/releases/tag/v0.1.0

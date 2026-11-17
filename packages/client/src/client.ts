@@ -6,10 +6,12 @@
  */
 import {
   decryptBlob,
+  type AttachmentFile,
   decryptNote,
   encryptBlob,
   encryptNote,
   NOTE_COLORS,
+  notePayload,
   unlockWithPassphrase,
   unlockWithRecovery,
   type NoteColor,
@@ -194,7 +196,9 @@ export class NoteFlareClient {
     for (let attempt = 1; ; attempt++) {
       const current = await this.get(id)
       const patch = typeof change === 'function' ? change(current) : change
-      const next = { ...current, ...definedOnly(patch) }
+      const next: Note = { ...current, ...definedOnly(patch) }
+      // An imported note shows its original edit date until its content changes here.
+      if (contentChanged(current, next)) delete next.importedUpdatedAt
       validate(next)
       try {
         return await this.push(next, current.version)
@@ -267,8 +271,22 @@ export class NoteFlareClient {
     return { id, markdown: `![${alt.replace(/[[\]\n\r]/g, ' ')}](/api/blobs/${id})` }
   }
 
-  /** Download and decrypt an attachment a note refers to as `/api/blobs/<id>`. */
-  async getAttachment(id: string): Promise<{ bytes: Uint8Array; type: string }> {
+  /**
+   * Encrypt and upload a file of any type. Its name and MIME type are stored inside the
+   * ciphertext; the returned Markdown is a link the app shows as a download chip.
+   */
+  async uploadFile(bytes: Uint8Array, name: string, type = 'application/octet-stream'): Promise<{ id: string; markdown: string }> {
+    if (bytes.length > MAX_ATTACHMENT_BYTES) throw new TypeError(`An attachment can be at most ${MAX_ATTACHMENT_BYTES} bytes`)
+    const id = crypto.randomUUID()
+    await this.requestRaw('PUT', `/blobs/${id}`, await encryptBlob(this.requireKey(), id, bytes, type, name))
+    return { id, markdown: `[${name.replace(/[[\]\n\r]/g, ' ').trim() || 'file'}](/api/blobs/${id})` }
+  }
+
+  /**
+   * Download and decrypt an attachment a note refers to as `/api/blobs/<id>`. `type` is an
+   * accepted image type or "application/octet-stream"; `file` is set for a stored file.
+   */
+  async getAttachment(id: string): Promise<{ bytes: Uint8Array; type: string; file?: AttachmentFile }> {
     const res = await this.requestRaw('GET', `/blobs/${id}`)
     return decryptBlob(this.requireKey(), id, new Uint8Array(await res.arrayBuffer()))
   }
@@ -292,12 +310,7 @@ export class NoteFlareClient {
 
   private async push(note: Note, baseVersion: number): Promise<Note> {
     const key = this.requireKey()
-    const { ciphertext, iv } = await encryptNote(key, note.id, {
-      title: note.title,
-      body: note.body,
-      color: note.color,
-      labels: note.labels,
-    })
+    const { ciphertext, iv } = await encryptNote(key, note.id, notePayload(note))
     const body: PutNoteBody = {
       ciphertext,
       iv,
@@ -404,5 +417,11 @@ function side(n: Note): MergeSide {
     archived: n.archived,
     trashedAt: n.trashedAt,
     position: n.position,
+    importedCreatedAt: n.importedCreatedAt,
+    importedUpdatedAt: n.importedUpdatedAt,
   }
+}
+
+function contentChanged(a: NotePayload, b: NotePayload) {
+  return a.title !== b.title || a.body !== b.body || a.color !== b.color || a.labels.join('\u0000') !== b.labels.join('\u0000')
 }
