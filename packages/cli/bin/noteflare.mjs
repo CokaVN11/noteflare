@@ -96,7 +96,7 @@ async function main() {
   switch (command) {
     case 'ls': {
       const notes = await nf.list({ archived: flags.all, label: flags.label })
-      if (flags.json) return console.log(JSON.stringify(notes, null, 2))
+      if (flags.json) return console.log(JSON.stringify(notes.map(({ extra: _extra, ...n }) => n), null, 2))
       for (const n of notes) {
         const mark = n.pinned ? '★' : n.archived ? '▢' : ' '
         const tags = n.labels.length ? `  #${n.labels.join(' #')}` : ''
@@ -106,6 +106,7 @@ async function main() {
     }
     case 'show': {
       const n = await find(nf, args.join(' '))
+      if (n.reminder) console.log(`Reminder: ${new Date(n.reminder).toISOString()}`)
       return console.log(toMarkdown(n, { frontmatter: false }))
     }
     case 'add': {
@@ -163,6 +164,7 @@ function toMarkdown(n, { frontmatter }) {
   if (frontmatter) {
     lines.push('---', `title: ${JSON.stringify(n.title)}`)
     if (n.labels.length) lines.push(`tags: [${n.labels.map((l) => JSON.stringify(l)).join(', ')}]`)
+    if (n.reminder) lines.push(`reminder: ${new Date(n.reminder).toISOString()}`)
     if (n.color !== 'default') lines.push(`color: ${n.color}`)
     if (n.pinned) lines.push('pinned: true')
     if (n.archived) lines.push('archived: true')

@@ -2,7 +2,7 @@
  * Import notes from a Simplenote export (Settings → Export notes → `notes.json`).
  * Only `activeNotes` are read; the trash is skipped.
  */
-import { validDate, type ParsedNote } from './importMarkdown'
+import { validDate, type ParsedNote } from './importFiles'
 
 const MAX_LABEL = 40
 

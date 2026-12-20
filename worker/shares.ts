@@ -120,6 +120,24 @@ const STRINGS = {
     net: 'Não foi possível carregar a nota. Tente de novo em instantes.',
     foot: 'Compartilhada pelo NoteFlare. Descriptografada no seu navegador; o servidor só guarda texto cifrado.',
   },
+  ja: {
+    title: '共有されたメモ',
+    loading: '復号中…',
+    gone: 'このリンクは有効期限が切れたか、無効になりました。',
+    noKey: 'このリンクは不完全です。# 以降の部分がありません。',
+    bad: 'このメモを復号できませんでした。リンク全体をコピーできているか確認してください。',
+    net: 'メモを読み込めませんでした。しばらくしてからもう一度お試しください。',
+    foot: 'NoteFlare から共有されました。お使いのブラウザー内で復号されます。サーバーには暗号文だけが保存されます。',
+  },
+  ar: {
+    title: 'ملاحظة مشتركة',
+    loading: 'جارٍ فك التشفير…',
+    gone: 'انتهت صلاحية هذا الرابط أو أُلغي.',
+    noKey: 'هذا الرابط غير مكتمل: الجزء الذي يلي # مفقود.',
+    bad: 'تعذّر فك تشفير هذه الملاحظة. تحقّق من أنك نسخت الرابط كاملًا.',
+    net: 'تعذّر تحميل الملاحظة. حاول مرة أخرى بعد قليل.',
+    foot: 'تمت المشاركة من NoteFlare. فُك التشفير في متصفحك، والخادم لا يخزّن إلا نصًا مشفّرًا.',
+  },
 }
 
 /**
@@ -148,7 +166,7 @@ export function sharePage(nonce: string): string {
 </head>
 <body>
 <main>
-  <article><h1 id="title"></h1><p id="status"></p><div id="body"></div></article>
+  <article><h1 id="title" dir="auto"></h1><p id="status"></p><div id="body" dir="auto"></div></article>
   <footer id="foot"></footer>
 </main>
 <script nonce="${nonce}">
@@ -157,6 +175,7 @@ export function sharePage(nonce: string): string {
   const lang = (navigator.language || 'en').slice(0, 2).toLowerCase();
   const t = S[lang] || S.en;
   document.documentElement.lang = S[lang] ? lang : 'en';
+  document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   const $ = (id) => document.getElementById(id);
   $('foot').textContent = t.foot;
   $('status').textContent = t.loading;
@@ -164,8 +183,8 @@ export function sharePage(nonce: string): string {
   const b64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
   const id = location.pathname.split('/')[2] || '';
   const key = location.hash.slice(1);
-  if (!/^[A-Za-z0-9_-]{22}$/.test(id)) return fail(t.gone);
-  if (!/^[A-Za-z0-9_-]{43}$/.test(key)) return fail(t.noKey);
+  if (!/^(?:[A-Za-z0-9_-]{11}|[A-Za-z0-9_-]{22})$/.test(id)) return fail(t.gone);
+  if (!/^(?:[A-Za-z0-9_-]{22}|[A-Za-z0-9_-]{43})$/.test(key)) return fail(t.noKey);
   let res;
   try { res = await fetch('/api/share/' + id, { cache: 'no-store', credentials: 'omit' }); } catch { return fail(t.net); }
   if (res.status === 404) return fail(t.gone);

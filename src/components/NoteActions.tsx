@@ -1,16 +1,20 @@
 import { useState, type ReactNode } from 'react'
-import { Archive, ArchiveRestore, Pin, RotateCcw, Share2, Trash2 } from 'lucide-react'
+import { Archive, ArchiveRestore, Copy, CopyPlus, Pin, RotateCcw, Share2, Trash2 } from 'lucide-react'
+import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
-import type { Note, NotePatch } from '@/lib/notes'
+import { noteText, type Note, type NotePatch } from '@/lib/notes'
 import { ColorPicker } from './ColorPicker'
+import { ReminderMenu } from './ReminderMenu'
 import { ShareDialog } from './ShareDialog'
 
 interface Props {
   note: Note
   onChange: (patch: NotePatch) => void
   onDeleteForever: () => void
+  /** Shown only where there is room (the editor); a card's row is full. */
+  onDuplicate?: () => void
 }
 
 function Act({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
@@ -41,7 +45,7 @@ export function PinButton({ note, onChange }: Pick<Props, 'note' | 'onChange'>) 
   )
 }
 
-export function NoteActions({ note, onChange, onDeleteForever }: Props) {
+export function NoteActions({ note, onChange, onDeleteForever, onDuplicate }: Props) {
   const { t } = useI18n()
   const [sharing, setSharing] = useState(false)
   if (note.trashedAt) {
@@ -59,16 +63,38 @@ export function NoteActions({ note, onChange, onDeleteForever }: Props) {
   return (
     <>
       <ColorPicker value={note.color} onChange={(color) => onChange({ color })} />
+      <ReminderMenu note={note} onChange={onChange} variant="icon" />
       <Act
         label={note.archived ? t('act.unarchive') : t('act.archive')}
         onClick={() => onChange({ archived: !note.archived, pinned: false })}
       >
         {note.archived ? <ArchiveRestore /> : <Archive />}
       </Act>
-      <Act label={t('act.share')} onClick={() => setSharing(true)}>
-        <Share2 />
+      {/* Shared links are served by the Worker: not in the demo. */}
+      {import.meta.env.VITE_DEMO !== '1' && (
+        <>
+          <Act label={t('act.share')} onClick={() => setSharing(true)}>
+            <Share2 />
+          </Act>
+          <ShareDialog note={note} open={sharing} onOpenChange={setSharing} />
+        </>
+      )}
+      <Act
+        label={t('act.copyText')}
+        onClick={() =>
+          navigator.clipboard.writeText(noteText(note)).then(
+            () => toast(t('nb.textCopied')),
+            () => toast.error(t('nb.copyFailed')),
+          )
+        }
+      >
+        <Copy />
       </Act>
-      <ShareDialog note={note} open={sharing} onOpenChange={setSharing} />
+      {onDuplicate && (
+        <Act label={t('act.copy')} onClick={onDuplicate}>
+          <CopyPlus />
+        </Act>
+      )}
       <Act label={t('act.trash')} onClick={() => onChange({ trashedAt: Date.now(), pinned: false })}>
         <Trash2 />
       </Act>

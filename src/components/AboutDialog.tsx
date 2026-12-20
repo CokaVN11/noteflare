@@ -14,7 +14,6 @@ import {
   DONATE_URL,
   ISSUES_URL,
   REPO_URL,
-  UPDATE_GUIDE_URL,
   type UpdateState,
 } from '@/lib/updates'
 import { NoteMarkdown } from './NoteMarkdown'
@@ -35,8 +34,8 @@ export function AboutDialog({ open, onOpenChange, tab, onTabChange, updates, onC
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="h-[min(42rem,calc(var(--vvh,100dvh)-2rem))] max-w-xl grid-rows-[auto_auto_minmax(0,1fr)_auto] gap-5 overflow-hidden">
-        <div className="flex items-center gap-3.5 pr-6">
-          <img src="/favicon.svg" alt="" className="size-12 shrink-0" />
+        <div className="flex items-center gap-3.5 pe-6">
+          <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="size-12 shrink-0" />
           <div className="min-w-0">
             <DialogTitle className="flex flex-wrap items-baseline gap-x-2">
               NoteFlare
@@ -74,6 +73,7 @@ export function AboutDialog({ open, onOpenChange, tab, onTabChange, updates, onC
               <span className="block text-sm font-medium">{t('about.donate')}</span>
               <span className="block text-xs text-muted-foreground">{t('about.donateBody')}</span>
             </span>
+            {/* translate-x: the arrow points up and right in every language, and moves the way it points */}
             <ArrowUpRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
           </a>
           <nav className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
@@ -164,7 +164,7 @@ function UpdateStatus({ state, onCheck }: { state: UpdateState; onCheck: () => v
                   )
                 ) : (
                   <Button size="sm" asChild>
-                    <a href={UPDATE_GUIDE_URL} target="_blank" rel="noopener noreferrer">
+                    <a href={t('up.guideUrl')} target="_blank" rel="noopener noreferrer">
                       {t('up.howTo')}
                     </a>
                   </Button>
@@ -206,17 +206,17 @@ function Changelog() {
   const shown = all ? CHANGELOG : CHANGELOG.slice(0, 3)
   if (!CHANGELOG.length) return <p className="text-sm text-muted-foreground">{t('about.noChangelog')}</p>
   return (
-    <ol className="relative grid gap-6 border-l pl-5">
+    <ol className="relative grid gap-6 border-s ps-5">
       {shown.map((r, i) => (
         <li
           key={r.version}
-          className="relative animate-in fade-in-0 slide-in-from-left-1 fill-mode-both duration-300"
+          className="relative animate-in fade-in-0 slide-in-from-left-1 rtl:slide-in-from-right-1 fill-mode-both duration-300"
           style={{ animationDelay: `${Math.min(i, 6) * 50}ms` }}
         >
           <span
             aria-hidden
             className={cn(
-              'absolute top-1.5 -left-[1.6rem] size-2.5 rounded-full ring-4 ring-background',
+              'absolute top-1.5 -start-[1.6rem] size-2.5 rounded-full ring-4 ring-background',
               r.version === APP_VERSION ? 'bg-primary' : 'bg-muted-foreground/40',
             )}
           />
@@ -232,7 +232,7 @@ function Changelog() {
       ))}
       {!all && CHANGELOG.length > shown.length && (
         <li>
-          <Button variant="ghost" size="sm" className="-ml-3" onClick={() => setAll(true)}>
+          <Button variant="ghost" size="sm" className="-ms-3" onClick={() => setAll(true)}>
             {t('about.olderReleases', { n: CHANGELOG.length - shown.length })}
           </Button>
         </li>

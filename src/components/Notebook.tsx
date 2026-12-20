@@ -1,25 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { Archive, Check, Coffee, Download, FileInput, Fingerprint, FileUp, FolderUp, HardDriveDownload, Info, Keyboard, KeyRound, Languages, LayoutGrid, Lock, LogOut, Moon, Plug, Plus, RefreshCw, Rows3, Search, SquareCheckBig, StickyNote, Sun, Trash2, X } from 'lucide-react'
+import { Archive, Bell, Check, Coffee, Download, FileInput, Fingerprint, FileUp, FolderUp, HardDriveDownload, Images, Import, Info, Keyboard, KeyRound, Languages, LayoutGrid, Lock, LogOut, MonitorSmartphone, Moon, Palette, Pencil, Plug, Plus, RefreshCw, Rows3, Search, SquareCheckBig, StickyNote, Sun, Tag, Timer, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipProvider } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { useVault } from '@/lib/vault'
-import { emptyNote, isEmptyNote, useNotes, type Note, type NotePatch } from '@/lib/notes'
+import { copyNote, emptyNote, isEmptyNote, useNotes, type Note, type NotePatch } from '@/lib/notes'
 import { prefersReducedMotion, transition, VT_CLASS, vtName } from '@/lib/motion'
-import { LANGS, useI18n } from '@/i18n'
+import { LANGS, useI18n, isRtl } from '@/i18n'
 import { useTheme } from '@/hooks/useTheme'
+import { BACKGROUNDS } from '@/lib/background'
+import { AUTO_LOCK_OPTIONS, readAutoLock, writeAutoLock, type AutoLock } from '@/lib/autoLock'
 import { useInstallPrompt } from '@/lib/pwa'
 import { NoteCard, type ReorderHandlers } from './NoteCard'
+import { noteMatches, searchTerms } from '@/lib/search'
+import { cardProps, MAX_REVEAL, stableHandlers, type BoardState, type CardHandlers } from '@/lib/cardProps'
 import { neighbourId, reorderPosition } from '@/lib/reorder'
 import { NoteEditor } from './NoteEditor'
+import { LabelMenu } from './LabelMenu'
+import { bulkLabelChanges, commonLabels, renameLabelChanges, resolveLabel, restoreLabelChanges, undoLabelChanges } from '@/lib/bulkLabels'
+import { RenameLabelDialog } from './RenameLabelDialog'
 import { ChangePassphraseDialog } from './ChangePassphraseDialog'
 import { PasskeysDialog } from './PasskeysDialog'
+import { ReminderPushDialog } from './ReminderPushDialog'
 import { IntegrationsDialog } from './IntegrationsDialog'
 import { BackupDialog } from './BackupDialog'
-import { AttachmentsContext, attachmentIds, clearAttachments, deleteAttachments } from '@/lib/attachments'
+import { firstCards, useMountCount } from '@/lib/progressive'
+import { AttachmentsContext, clearAttachments, deleteAttachments, unusedAttachments, uploadAttachment } from '@/lib/attachments'
 import { SaveIndicator, useSyncLabel } from './SaveIndicator'
 import { AboutDialog, type AboutTab } from './AboutDialog'
 import { ShortcutsDialog } from './ShortcutsDialog'
@@ -28,12 +37,15 @@ import { DONATE_URL, takeNewReleases, useUpdates } from '@/lib/updates'
 import { onLaunch, type LaunchAction } from '@/lib/launch'
 import { themeTransition } from '@/lib/motion'
 import { ImportDropzone, type ImportHandle } from './ImportDropzone'
+import { ImageLibrary } from './ImageLibrary'
+import { scanLibrary } from '@/lib/library'
+import { useReminderAlerts, withReminders } from '@/lib/reminders'
+import { usePushSync } from '@/lib/push'
 
-type View = { kind: 'notes' } | { kind: 'archive' } | { kind: 'trash' } | { kind: 'label'; label: string }
+type View = { kind: 'notes' } | { kind: 'archive' } | { kind: 'trash' } | { kind: 'label'; label: string } | { kind: 'images' } | { kind: 'reminders' }
 
 const byPosition = (a: Note, b: Note) => b.position - a.position
 const sameView = (a: View, b: View) => a.kind === b.kind && (a.kind !== 'label' || a.label === (b as typeof a).label)
-const MAX_REVEAL = 18
 const LAYOUT_KEY = 'noteflare:layout'
 type Layout = 'grid' | 'list'
 
@@ -47,14 +59,17 @@ function readLayout(): Layout {
 
 export function Notebook({ dek }: { dek: CryptoKey }) {
   const { t, lang, setLang } = useI18n()
-  const { email, lock, signOut, attachments, passkeySupport } = useVault()
+  const { email, lock, signOut, attachments, passkeySupport, remembered } = useVault()
   const attachmentsState = useMemo(() => ({ dek, enabled: attachments }), [dek, attachments])
   // Decrypted images live only while the notebook is unlocked.
   useEffect(() => clearAttachments, [dek])
   const { canInstall, install, needsIosHelp } = useInstallPrompt()
   const [iosHelpOpen, setIosHelpOpen] = useState(false)
   const store = useNotes(dek)
-  const { theme, setTheme } = useTheme()
+  const { theme, setTheme, background, setBackground } = useTheme()
+  const [autoLockChoice, setAutoLockChoice] = useState(readAutoLock)
+  const autoLockLabel = (v: AutoLock) =>
+    v === 0 ? t('nb.autoLockNever') : v === 60 ? t('nb.autoLockHour') : v >= 120 ? t('nb.autoLockHours', { n: v / 60 }) : t('nb.autoLockMinutes', { n: v })
   const [view, setView] = useState<View>({ kind: 'notes' })
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<Note | null>(null)
@@ -64,6 +79,7 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
   const [focusId, setFocusId] = useState<string | null>(null)
   const [pwOpen, setPwOpen] = useState(false)
   const [pkOpen, setPkOpen] = useState(false)
+  const [pushOpen, setPushOpen] = useState(false)
   const [intOpen, setIntOpen] = useState(false)
   const [backupOpen, setBackupOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
@@ -78,6 +94,7 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
   const navRef = useRef<HTMLDivElement>(null)
   /** The two lists as displayed, for drag-and-drop reordering. */
   const sectionsRef = useRef<{ pinned: Note[]; others: Note[] }>({ pinned: [], others: [] })
+  const byIdRef = useRef(store.byId)
 
   useEffect(() => {
     if (query === appliedQuery) return
@@ -145,47 +162,52 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     }
   }, [store.notes])
 
+  const reminderCount = useMemo(() => withReminders(store.notes).length, [store.notes])
+
+  const library = useMemo(() => scanLibrary(store.notes), [store.notes])
+  const showLibrary = attachments || library.images.length + library.files.length > 0
+
   const visible = useMemo(() => {
-    const q = appliedQuery.trim().toLocaleLowerCase()
-    return store.notes
-      .filter((n) => {
-        switch (view.kind) {
-          case 'notes': return !n.trashedAt && !n.archived
-          case 'archive': return !n.trashedAt && n.archived
-          case 'trash': return !!n.trashedAt
-          case 'label': return !n.trashedAt && n.labels.includes(view.label)
-        }
-      })
-      .filter((n) => !q || `${n.title}\n${n.body}\n${n.labels.join(' ')}`.toLocaleLowerCase().includes(q))
-      .sort(byPosition)
+    const terms = searchTerms(appliedQuery)
+    if (view.kind === 'reminders') return withReminders(store.notes).filter((n) => noteMatches(n, terms))
+    if (view.kind === 'images') return []
+    return store.notes.filter((n) => inView(n, view) && noteMatches(n, terms)).sort(byPosition)
   }, [store.notes, view, appliedQuery])
 
-  const pinned = view.kind === 'trash' ? [] : visible.filter((n) => n.pinned)
-  const others = view.kind === 'trash' ? visible : visible.filter((n) => !n.pinned)
+  /** A search that finds nothing here: how many notes match in Notes, Archive and Trash. */
+  const elsewhere = useMemo(() => {
+    const terms = searchTerms(appliedQuery)
+    if (!terms.length || visible.length || view.kind === 'images') return []
+    return PLACES.filter((kind) => kind !== view.kind)
+      .map((kind) => ({ kind, n: store.notes.filter((n) => inView(n, { kind }) && noteMatches(n, terms)).length }))
+      .filter((place) => place.n > 0)
+  }, [store.notes, view, appliedQuery, visible.length])
+
+  const pinned = view.kind === 'trash' || view.kind === 'reminders' ? [] : visible.filter((n) => n.pinned)
+  const others = view.kind === 'trash' || view.kind === 'reminders' ? visible : visible.filter((n) => !n.pinned)
   const ordered = [...pinned, ...others]
+  // Several hundred cards are mounted in steps after unlocking, so the first ones can be used at once.
+  const shown = firstCards(pinned, others, useMountCount(ordered.length, !store.loading))
   sectionsRef.current = { pinned, others }
+  byIdRef.current = store.byId
   const selecting = selected !== null && view.kind !== 'trash'
   // Only notes still shown count: a search or a sync may have removed some.
   const picked = selecting ? ordered.filter((n) => selected.has(n.id)) : []
   const canReorder = view.kind !== 'trash' && !selecting
-  const revealIndex = (id: string) => {
-    if (!revealing) return undefined
-    const i = ordered.findIndex((n) => n.id === id)
-    return i >= 0 && i < MAX_REVEAL ? i : undefined
-  }
 
   const newNote = () => {
     const n = emptyNote()
     if (view.kind === 'label') n.labels = [view.label]
     if (view.kind === 'archive') n.archived = true
-    transition(() => setEditing(n))
+    transition(() => setEditing(n), 'none')
   }
 
   // Shortcuts: "/" to search, "c" for a new note, "?" for the list of shortcuts.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && selected && !editing) return setSelected(null)
       const el = e.target as HTMLElement
+      // Escape in the selection bar's label menu closes the menu, not select mode.
+      if (e.key === 'Escape' && selected && !editing && !el.closest('[role=menu]')) return setSelected(null)
       if (editing || el.closest('input, textarea, [contenteditable], [role=dialog], [role=menu]')) return
       if (e.key === '/') (e.preventDefault(), searchRef.current?.focus())
       if (e.key === 'c' && !selecting && !e.metaKey && !e.ctrlKey) (e.preventDefault(), newNote())
@@ -196,7 +218,7 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
   })
 
   const { update, upsert, flush, discard, destroy, importMany, status } = store
-  const saveState = !status.online || status.authExpired ? 'local' : status.syncing || status.pending ? 'saving' : 'idle'
+  const saveState = !status.online || status.authExpired || status.serverError ? 'local' : status.syncing || status.pending ? 'saving' : 'idle'
 
   // Launches from outside the app: the "New note" shortcut, something shared to NoteFlare,
   // or .md files opened with the installed app. They wait until the notes have loaded.
@@ -204,9 +226,10 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
   launchRef.current = (a) => {
     if (a.kind === 'new') return newNote()
     if (a.kind === 'files') return importer.current?.importFiles(a.files)
+    if (a.kind === 'note') return open(a.id)
     const n = { ...emptyNote(), title: a.title, body: a.text }
     upsert(n) // saved straight away, so nothing shared is lost if the app closes
-    transition(() => setEditing(n))
+    transition(() => setEditing(n), 'none')
   }
   useEffect(() => {
     if (store.loading) return
@@ -231,13 +254,17 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     flush()
     location.assign('/')
   }
-  const open = useCallback(
-    (id: string) => {
-      const n = store.byId.get(id)
-      if (n) transition(() => setEditing(n))
-    },
-    [store.byId],
-  )
+  const open = (id: string) => {
+    const n = store.byId.get(id)
+    // Nothing else moves when a note opens: only its card morphs into the editor.
+    if (n) transition(() => setEditing(n), { id })
+  }
+  useReminderAlerts(store.notes, open)
+  usePushSync(store.notes, lang)
+  const openFromLibrary = (id: string) => {
+    const n = store.byId.get(id)
+    if (n) transition(() => setEditing(n), 'none')
+  }
 
   const moveWithUndo = useCallback(
     (id: string, patch: NotePatch, message: string, undo: NotePatch) => {
@@ -258,21 +285,64 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     [update, moveWithUndo, t],
   )
 
-  const deleteForever = useCallback(
-    (id: string) => {
-      transition(() => {
-        setEditing((e) => (e?.id === id ? null : e))
-        // Images that only this note used go with it.
-        const mine = attachmentIds(store.byId.get(id)?.body ?? '')
-        const used = new Set(store.notes.filter((n) => n.id !== id).flatMap((n) => attachmentIds(n.body)))
-        void destroy(id).then(() => {
-          toast(t('nb.deletedForever'))
-          deleteAttachments(mine.filter((a) => !used.has(a)))
-        })
+  const deleteForever = (id: string) => {
+    transition(() => {
+      setEditing((e) => (e?.id === id ? null : e))
+      // Images that only this note used go with it, thumbnails included.
+      const unused = unusedAttachments(
+        [store.byId.get(id)?.body ?? ''],
+        store.notes.filter((n) => n.id !== id).map((n) => n.body),
+      )
+      void destroy(id).then(() => {
+        toast(t('nb.deletedForever'))
+        deleteAttachments(unused)
       })
-    },
-    [destroy, t, store.byId, store.notes],
-  )
+    })
+  }
+
+  const duplicate = (note: Note) => {
+    transition(() => void upsert(copyNote(note), { immediate: true }))
+    toast(t('nb.copied'))
+  }
+
+  const [renaming, setRenaming] = useState<string | null>(null)
+  /** Rename a label on every note (trashed ones too). An existing target merges. One toast undoes it. */
+  const renameLabel = (from: string, typed: string) => {
+    const to = resolveLabel(typed, labels, from)
+    const merged = labels.includes(to)
+    const changes = renameLabelChanges(store.notes, from, to)
+    if (!changes.length) return
+    transition(() => {
+      for (const c of changes) update(c.id, { labels: c.labels }, { immediate: true })
+      setView((v) => (v.kind === 'label' && v.label === from ? { kind: 'label', label: to } : v))
+    })
+    toast(merged ? t('labels.merged', { from, to }) : t('labels.renamed', { l: to }), {
+      action: {
+        label: t('common.undo'),
+        onClick: () =>
+          transition(() => {
+            restoreLabelChanges(changes, (id) => byIdRef.current.get(id)).forEach((c) => update(c.id, { labels: c.labels }, { immediate: true }))
+            setView((v) => (v.kind === 'label' && v.label === to && !merged ? { kind: 'label', label: from } : v))
+          }),
+      },
+    })
+  }
+  /** Take a label off every note (the notes stay), after asking. One toast undoes it. */
+  const deleteLabel = (label: string) => {
+    const changes = bulkLabelChanges(store.notes, label, false)
+    if (!changes.length) return
+    if (!window.confirm(changes.length === 1 ? t('labels.deleteConfirmOne', { l: label }) : t('labels.deleteConfirm', { l: label, n: changes.length }))) return
+    transition(() => {
+      for (const c of changes) update(c.id, { labels: c.labels }, { immediate: true })
+      setView((v) => (v.kind === 'label' && v.label === label ? { kind: 'notes' } : v))
+    })
+    toast(t('labels.deleted', { l: label }), {
+      action: {
+        label: t('common.undo'),
+        onClick: () => undoLabelChanges(changes, (id) => byIdRef.current.get(id), label, false).forEach((c) => update(c.id, { labels: c.labels }, { immediate: true })),
+      },
+    })
+  }
 
   const toggleSelected = useCallback((id: string) => {
     setSelected((cur) => {
@@ -296,6 +366,20 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     })
     toast(ids.length === 1 ? t('nb.movedToTrash') : t('nb.movedManyToTrash', { n: ids.length }), {
       action: { label: t('common.undo'), onClick: () => transition(() => ids.forEach((id) => update(id, { trashedAt: null }, { immediate: true }))) },
+    })
+  }
+  /** Add the label to every picked note, or take it off all of them when they all have it. One toast undoes the batch. */
+  const labelSelected = (label: string) => {
+    const add = !commonLabels(picked).includes(label)
+    const changes = bulkLabelChanges(picked, label, add)
+    if (!changes.length) return
+    for (const c of changes) update(c.id, { labels: c.labels }, { immediate: true })
+    toast(t(add ? 'nb.labelAdded' : 'nb.labelRemoved', { l: label }), {
+      // Undo works on the notes as they are by then, so a label set after this batch is kept.
+      action: {
+        label: t('common.undo'),
+        onClick: () => undoLabelChanges(changes, (id) => byIdRef.current.get(id), label, add).forEach((c) => update(c.id, { labels: c.labels }, { immediate: true })),
+      },
     })
   }
 
@@ -342,17 +426,35 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     [moveTo],
   )
 
+  // Cards are memoized and there may be hundreds: their handlers keep one identity for good,
+  // so an edit to one note (a new `store.byId` per keystroke) re-renders only that note's card.
+  const handlersRef = useRef<CardHandlers>(null as never)
+  handlersRef.current = { onOpen: open, onChange: change, onDeleteForever: deleteForever, onSelect: toggleSelected }
+  const [cardHandlers] = useState(() => stableHandlers(() => handlersRef.current))
+  const board: BoardState = {
+    editingId: editing?.id ?? null,
+    focusId,
+    dragId,
+    overId,
+    selected: selecting ? selected : null,
+    reorder: canReorder ? reorder : undefined,
+    revealing,
+    highlight: appliedQuery.trim(),
+  }
+
   /** Delete everything in the trash forever, after asking. Images only those notes used go too. */
   const emptyTrash = async () => {
     const trashed = store.notes.filter((n) => n.trashedAt)
     if (!trashed.length) return
     if (!window.confirm(trashed.length === 1 ? t('nb.emptyTrashConfirmOne') : t('nb.emptyTrashConfirm', { n: trashed.length }))) return
     const gone = new Set(trashed.map((n) => n.id))
-    const mine = [...new Set(trashed.flatMap((n) => attachmentIds(n.body)))]
-    const used = new Set(store.notes.filter((n) => !gone.has(n.id)).flatMap((n) => attachmentIds(n.body)))
+    const unused = unusedAttachments(
+      trashed.map((n) => n.body),
+      store.notes.filter((n) => !gone.has(n.id)).map((n) => n.body),
+    )
     setEditing((e) => (e && gone.has(e.id) ? null : e))
     for (const n of trashed) await destroy(n.id)
-    deleteAttachments(mine.filter((a) => !used.has(a)))
+    deleteAttachments(unused)
     toast(t('nb.trashEmptied'))
   }
 
@@ -386,7 +488,10 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     const nav = navRef.current
     const active = nav?.querySelector<HTMLElement>('[aria-current="page"]')
     if (!nav || !active) return
-    const left = active.offsetLeft - nav.clientWidth / 2 + active.offsetWidth / 2
+    // Distance of the chip's centre from the row's centre; works in both directions.
+    const chip = active.getBoundingClientRect()
+    const row = nav.getBoundingClientRect()
+    const left = nav.scrollLeft + chip.left + chip.width / 2 - (row.left + row.width / 2)
     nav.scrollTo({ left, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
   }, [view])
 
@@ -396,7 +501,11 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
     const nav = navRef.current
     if (!nav) return
     const update = () =>
-      setEdges({ start: nav.scrollLeft > 4, end: nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 4 })
+      {
+      // Right-to-left rows scroll from 0 down to a negative scrollLeft.
+      const scrolled = Math.abs(nav.scrollLeft)
+      setEdges({ start: scrolled > 4, end: scrolled + nav.clientWidth < nav.scrollWidth - 4 })
+    }
     update()
     nav.addEventListener('scroll', update, { passive: true })
     const ro = new ResizeObserver(update)
@@ -413,7 +522,7 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
       <header className="sticky top-0 z-30 border-b bg-background/85 pt-[env(safe-area-inset-top)] backdrop-blur-md" style={{ viewTransitionName: 'site-header' }}>
         <div className="mx-auto flex h-16 max-w-[84rem] items-center gap-3 px-3 sm:px-6">
           <a
-            href="/"
+            href={import.meta.env.BASE_URL}
             className="flex shrink-0 items-center gap-2.5 rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
             aria-label="NoteFlare"
             onClick={(e) => {
@@ -425,13 +534,13 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
               window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
             }}
           >
-            <img src="/favicon.svg" alt="" className="size-8" />
+            <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="size-8" />
             <span className="text-lg font-semibold tracking-tight max-sm:hidden">NoteFlare</span>
           </a>
 
           <label className="relative mx-auto flex max-w-xl flex-1 items-center">
             <span className="sr-only">{t('nb.searchLabel')}</span>
-            <Search className="pointer-events-none absolute left-3.5 size-4 text-muted-foreground" />
+            <Search className="pointer-events-none absolute start-3.5 size-4 text-muted-foreground" />
             <input
               ref={searchRef}
               type="search"
@@ -440,14 +549,14 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => e.key === 'Escape' && (setQuery(''), e.currentTarget.blur())}
               placeholder={t('nb.searchPlaceholder')}
-              className="h-10 w-full rounded-full bg-muted pr-9 pl-10 text-sm outline-none transition-[background-color,box-shadow] placeholder:text-muted-foreground focus:bg-surface focus:shadow-[0_0_0_1.5px_var(--ring)] [&::-webkit-search-cancel-button]:hidden"
+              className="h-10 w-full rounded-full bg-muted pe-9 ps-10 text-sm outline-none transition-[background-color,box-shadow] placeholder:text-muted-foreground focus:bg-surface focus:shadow-[0_0_0_1.5px_var(--ring)] [&::-webkit-search-cancel-button]:hidden"
             />
             {query ? (
-              <button type="button" aria-label={t('nb.clearSearch')} className="absolute right-2.5 rounded-full p-1 text-muted-foreground hover:text-foreground" onClick={() => setQuery('')}>
+              <button type="button" aria-label={t('nb.clearSearch')} className="absolute end-2.5 rounded-full p-1 text-muted-foreground hover:text-foreground" onClick={() => setQuery('')}>
                 <X className="size-4" />
               </button>
             ) : (
-              <kbd className="pointer-events-none absolute right-3 rounded border px-1.5 font-mono text-[11px] text-muted-foreground max-sm:hidden">/</kbd>
+              <kbd className="pointer-events-none absolute end-3 rounded border px-1.5 font-mono text-[11px] text-muted-foreground max-sm:hidden">/</kbd>
             )}
           </label>
 
@@ -494,39 +603,46 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
                     {email?.[0]?.toUpperCase()}
                   </span>
                   {updates.updateAvailable && (
-                    <span aria-hidden className="absolute top-0.5 right-0.5 size-2.5 rounded-full bg-link ring-2 ring-background animate-in zoom-in-0 duration-300 ease-[var(--ease-spring)]" />
+                    <span aria-hidden className="absolute top-0.5 end-0.5 size-2.5 rounded-full bg-link ring-2 ring-background animate-in zoom-in-0 duration-300 ease-[var(--ease-spring)]" />
                   )}
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-64">
+              <DropdownMenuContent align="end" className="w-auto min-w-64 max-w-[calc(100vw-1rem)]">
                 <DropdownMenuLabel className="truncate">{email}</DropdownMenuLabel>
                 {/* The sync state in words: on a phone the header only has room for its icon. */}
                 <DropdownMenuItem onSelect={syncNow} className="text-xs text-muted-foreground">
                   <RefreshCw /> <span className="truncate">{syncLabel}</span>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => importer.current?.pickFolder()}>
-                  <FolderUp /> {t('nb.importFolder')}
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => importer.current?.pickFiles()}>
-                  <FileUp /> {t('nb.importFiles')}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => {
-                    toast(t('imp.keepHint'))
-                    importer.current?.pickFolder()
-                  }}
-                >
-                  <StickyNote /> {t('nb.importKeep')}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => {
-                    toast(t('imp.otherHint'))
-                    importer.current?.pickFiles()
-                  }}
-                >
-                  <FileInput /> {t('nb.importOther')}
-                </DropdownMenuItem>
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    <Import /> {t('nb.import')}
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent>
+                    <DropdownMenuItem onSelect={() => importer.current?.pickFolder()}>
+                      <FolderUp /> {t('nb.importFolder')}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => importer.current?.pickFiles()}>
+                      <FileUp /> {t('nb.importFiles')}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        toast(t('imp.keepHint'))
+                        importer.current?.pickFolder()
+                      }}
+                    >
+                      <StickyNote /> {t('nb.importKeep')}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        toast(t('imp.otherHint'))
+                        importer.current?.pickFiles()
+                      }}
+                    >
+                      <FileInput /> {t('nb.importOther')}
+                    </DropdownMenuItem>
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
                 {(canInstall || needsIosHelp) && (
                   <DropdownMenuItem onSelect={() => (canInstall ? void install() : setIosHelpOpen(true))}>
                     <Download /> {t('nb.install')}
@@ -535,23 +651,74 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
                 <DropdownMenuItem onSelect={() => (flush(), setBackupOpen(true))}>
                   <HardDriveDownload /> {t('nb.backup')}
                 </DropdownMenuItem>
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    <Languages /> <span className="flex-1">{t('nb.language')}</span>
+                    <span className="text-xs text-muted-foreground" lang={lang}>{LANGS.find((l) => l.code === lang)?.name}</span>
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent>
+                    {LANGS.map((l) => (
+                      <DropdownMenuItem key={l.code} onSelect={() => setLang(l.code)} lang={l.code}>
+                        <span className="grid size-4 place-items-center">{lang === l.code && <Check />}</span>
+                        {l.name}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    <Palette /> <span className="flex-1">{t('nb.background')}</span>
+                    <span className="text-xs text-muted-foreground">{t(`bg.${background}`)}</span>
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent>
+                    {BACKGROUNDS.map((b) => (
+                      <DropdownMenuItem key={b.id} onSelect={() => setBackground(b.id)}>
+                        <span className="grid size-4 place-items-center">{background === b.id && <Check />}</span>
+                        <span className="size-4 rounded-full border border-border" style={{ background: `linear-gradient(135deg, ${b.light} 50%, ${b.dark} 50%)` }} />
+                        {t(`bg.${b.id}`)}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    <Timer /> <span className="flex-1">{t('nb.autoLock')}</span>
+                    <span className="text-xs text-muted-foreground">{remembered ? t('nb.autoLockOff') : autoLockLabel(autoLockChoice)}</span>
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent>
+                    {AUTO_LOCK_OPTIONS.map((v) => (
+                      <DropdownMenuItem key={v} onSelect={() => { writeAutoLock(v); setAutoLockChoice(v) }}>
+                        <span className="grid size-4 place-items-center">{autoLockChoice === v && <Check />}</span>
+                        {autoLockLabel(v)}
+                      </DropdownMenuItem>
+                    ))}
+                    <DropdownMenuSeparator />
+                    <p className="max-w-56 px-2 py-1.5 text-xs text-muted-foreground">{remembered ? t('nb.rememberedHint') : t('nb.autoLockHint')}</p>
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+                {remembered && (
+                  <>
+                    <DropdownMenuItem onSelect={() => transition(lock)}>
+                      <MonitorSmartphone /> {t('nb.forgetDevice')}
+                    </DropdownMenuItem>
+                    <p className="px-2 pb-1.5 text-xs text-muted-foreground">{t('nb.rememberedHint')}</p>
+                  </>
+                )}
                 <DropdownMenuSeparator />
-                <DropdownMenuLabel className="flex items-center gap-2">
-                  <Languages className="size-3.5" /> {t('nb.language')}
-                </DropdownMenuLabel>
-                {LANGS.map((l) => (
-                  <DropdownMenuItem key={l.code} onSelect={() => setLang(l.code)} lang={l.code}>
-                    <span className="grid size-4 place-items-center">{lang === l.code && <Check />}</span>
-                    {l.name}
-                  </DropdownMenuItem>
-                ))}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => setIntOpen(true)}>
-                  <Plug /> {t('nb.integrations')}
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setPwOpen(true)}>
-                  <KeyRound /> {t('nb.changePassphrase')}
-                </DropdownMenuItem>
+                {/* The demo has no server for tokens, and its passphrase is fixed (shown in the banner). */}
+                {import.meta.env.VITE_DEMO !== '1' && (
+                  <>
+                    <DropdownMenuItem onSelect={() => setIntOpen(true)}>
+                      <Plug /> {t('nb.integrations')}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setPwOpen(true)}>
+                      <KeyRound /> {t('nb.changePassphrase')}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setPushOpen(true)}>
+                      <Bell /> {t('push.menu')}
+                    </DropdownMenuItem>
+                  </>
+                )}
                 {passkeySupport && (
                   <DropdownMenuItem onSelect={() => setPkOpen(true)}>
                     <Fingerprint /> {t('nb.passkeys')}
@@ -559,13 +726,13 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
                 )}
                 <DropdownMenuItem onSelect={() => setKeysOpen(true)} className="max-md:hidden">
                   <Keyboard /> {t('nb.shortcuts')}
-                  <kbd className="ml-auto font-mono text-xs text-muted-foreground">?</kbd>
+                  <kbd className="ms-auto font-mono text-xs text-muted-foreground">?</kbd>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onSelect={() => openAbout('updates')}>
-                  <Info /> {t('nb.about')}
+                  <Info /> <span className="whitespace-nowrap">{t('nb.about')}</span>
                   {updates.updateAvailable && (
-                    <span className="ml-auto rounded-full bg-primary/15 px-1.5 py-0.5 text-[11px] font-medium text-link">{t('nb.updateReady')}</span>
+                    <span className="ms-auto shrink-0 whitespace-nowrap rounded-full bg-primary/15 px-1.5 py-0.5 text-[11px] font-medium text-link">{t('nb.updateReady')}</span>
                   )}
                 </DropdownMenuItem>
                 <DropdownMenuItem asChild>
@@ -577,21 +744,23 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
                 <DropdownMenuItem onSelect={() => transition(lock)}>
                   <Lock /> {t('nb.lockNow')}
                 </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => void handleSignOut()}>
-                  <LogOut /> {t('nb.signOut')}
-                </DropdownMenuItem>
+                {import.meta.env.VITE_DEMO !== '1' && (
+                  <DropdownMenuItem onSelect={() => void handleSignOut()}>
+                    <LogOut /> {t('nb.signOut')}
+                  </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
         </div>
 
-        {/* Notes and labels scroll sideways; Archive and Trash stay put, so they are always in reach. */}
+        {/* Notes and labels scroll sideways; Images, Archive and Trash stay put, so they are always in reach. */}
         <nav aria-label={t('nb.filters')} className="mx-auto flex max-w-[84rem] items-start gap-2 px-3 pb-3 sm:px-6">
           <div
             ref={navRef}
             className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]"
             style={{
-              maskImage: `linear-gradient(to right, ${edges.start ? 'transparent, black 2.5rem' : 'black, black'}, ${edges.end ? 'black calc(100% - 2.5rem), transparent' : 'black, black'})`,
+              maskImage: `linear-gradient(to ${isRtl() ? 'left' : 'right'}, ${edges.start ? 'transparent, black 2.5rem' : 'black, black'}, ${edges.end ? 'black calc(100% - 2.5rem), transparent' : 'black, black'})`,
             }}
           >
           <ul className="flex w-max gap-2">
@@ -600,12 +769,22 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
             </Chip>
             {labels.map((l) => (
               <Chip key={l} active={view.kind === 'label' && view.label === l} onClick={() => go({ kind: 'label', label: l })} title={l}>
-                <span className="block max-w-[14rem] truncate">#{l}</span>
+                <span dir="auto" className="block max-w-[14rem] truncate">#{l}</span>
               </Chip>
             ))}
           </ul>
           </div>
           <ul className="flex shrink-0 gap-1 sm:gap-2">
+            {(reminderCount > 0 || view.kind === 'reminders') && (
+              <Chip
+                active={view.kind === 'reminders'}
+                onClick={() => go({ kind: 'reminders' })}
+                count={reminderCount}
+                icon={<Bell />}
+                label={t('rem.view')}
+              />
+            )}
+            {showLibrary && <Chip active={view.kind === 'images'} onClick={() => go({ kind: 'images' })} count={library.images.length} icon={<Images />} label={t('nb.images')} />}
             <Chip active={view.kind === 'archive'} onClick={() => go({ kind: 'archive' })} count={counts.archive} icon={<Archive />} label={t('nb.archive')} />
             <Chip active={view.kind === 'trash'} onClick={() => go({ kind: 'trash' })} count={counts.trash} icon={<Trash2 />} label={t('nb.trash')} />
           </ul>
@@ -621,6 +800,12 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
             </Button>
           </div>
         )}
+        {status.unreadable > 0 && (
+          <div role="status" className="mb-5 rounded-lg border border-border px-4 py-3 text-sm">
+            <p className="font-medium">{status.unreadable === 1 ? t('nb.unreadableOne') : t('nb.unreadable', { n: status.unreadable })}</p>
+            <p className="mt-1 text-muted-foreground">{t('nb.unreadableHint')}</p>
+          </div>
+        )}
         {appliedQuery.trim() && visible.length > 0 && (
           <p key={visible.length} role="status" className="mb-5 px-1 text-sm text-muted-foreground animate-in fade-in-0 duration-200">
             {visible.length === 1 ? t('nb.resultOne') : t('nb.results', { n: visible.length })}
@@ -628,7 +813,24 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
         )}
 
         {!selecting && view.kind !== 'trash' && !store.loading && visible.length > 0 && (
-          <div className="mb-3 flex justify-end">
+          <div className="mb-3 flex justify-end gap-1">
+            {view.kind === 'label' && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="sm" className="text-muted-foreground">
+                    <Tag /> {t('labels.edit')}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => setRenaming(view.label)}>
+                    <Pencil /> {t('labels.rename')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => deleteLabel(view.label)}>
+                    <Trash2 /> {t('labels.delete')}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
             <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setSelected(new Set())}>
               <SquareCheckBig /> {t('nb.select')}
             </Button>
@@ -637,21 +839,23 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
 
         {store.loading ? (
           <Skeleton label={t('nb.decryptingNotes')} />
+        ) : view.kind === 'images' ? (
+          <ImageLibrary library={library} query={appliedQuery} onOpenNote={openFromLibrary} />
         ) : !visible.length ? (
-          <Empty view={view} query={appliedQuery} onNew={newNote} />
+          <Empty view={view} query={appliedQuery} elsewhere={elsewhere} onGo={(kind) => go({ kind })} onNew={newNote} />
         ) : (
           <>
             {pinned.length > 0 && (
               <Section label={t('nb.pinned')} layout={layout}>
-                {pinned.map((n) => (
-                  <NoteCard key={n.id} note={n} revealIndex={revealIndex(n.id)} lifted={editing?.id === n.id} focused={focusId === n.id} onOpen={open} onChange={change} onDeleteForever={deleteForever} reorder={canReorder ? reorder : undefined} dragging={dragId === n.id} dropTarget={overId === n.id} selecting={selecting} selected={selecting && selected.has(n.id)} onSelect={toggleSelected} />
+                {shown.pinned.map((n, i) => (
+                  <NoteCard key={n.id} {...cardProps(n, i, board, cardHandlers)} />
                 ))}
               </Section>
             )}
-            {others.length > 0 && (
+            {shown.others.length > 0 && (
               <Section label={pinned.length ? t('nb.others') : undefined} layout={layout}>
-                {others.map((n) => (
-                  <NoteCard key={n.id} note={n} revealIndex={revealIndex(n.id)} lifted={editing?.id === n.id} focused={focusId === n.id} onOpen={open} onChange={change} onDeleteForever={deleteForever} reorder={canReorder ? reorder : undefined} dragging={dragId === n.id} dropTarget={overId === n.id} selecting={selecting} selected={selecting && selected.has(n.id)} onSelect={toggleSelected} />
+                {shown.others.map((n, i) => (
+                  <NoteCard key={n.id} {...cardProps(n, pinned.length + i, board, cardHandlers)} />
                 ))}
               </Section>
             )}
@@ -674,6 +878,7 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
           <Button variant="ghost" size="sm" onClick={selectAll}>
             {allPicked ? t('nb.selectNone') : t('nb.selectAll')}
           </Button>
+          <LabelMenu value={commonLabels(picked)} allLabels={labels} onToggle={labelSelected} disabled={!picked.length} />
           <Button variant="outline" size="sm" disabled={!picked.length} onClick={trashSelected}>
             <Trash2 /> {t('nb.trashSelected')}
           </Button>
@@ -687,7 +892,8 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
           aria-keyshortcuts="c"
           style={{ viewTransitionName: isNewDraft ? 'none' : 'composer', viewTransitionClass: VT_CLASS.fab }}
           className={cn(
-            'group fixed right-[calc(1.25rem+env(safe-area-inset-right))] bottom-[calc(1.25rem+env(safe-area-inset-bottom))] z-30 flex h-14 items-center gap-2 rounded-2xl bg-primary pr-5 pl-4 font-medium text-primary-foreground outline-none sm:right-[calc(2rem+env(safe-area-inset-right))] sm:bottom-[calc(2rem+env(safe-area-inset-bottom))]',
+            // The end side: right, or left in a right-to-left language (each with its own safe-area inset).
+            'group fixed end-[calc(1.25rem+env(safe-area-inset-right))] rtl:end-[calc(1.25rem+env(safe-area-inset-left))] bottom-[calc(1.25rem+env(safe-area-inset-bottom))] z-30 flex h-14 items-center gap-2 rounded-2xl bg-primary pe-5 ps-4 font-medium text-primary-foreground outline-none sm:end-[calc(2rem+env(safe-area-inset-right))] sm:rtl:end-[calc(2rem+env(safe-area-inset-left))] sm:bottom-[calc(2rem+env(safe-area-inset-bottom))]',
             'shadow-[0_10px_30px_-10px_color-mix(in_oklab,var(--primary)_80%,transparent)] transition-[transform,box-shadow] duration-200 ease-[var(--ease-out)]',
             'hover:-translate-y-0.5 hover:shadow-[0_14px_34px_-10px_color-mix(in_oklab,var(--flare)_70%,transparent)] active:translate-y-0 active:scale-[0.97]',
             'focus-visible:ring-[3px] focus-visible:ring-ring/50',
@@ -703,7 +909,8 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
 
       <ImportDropzone
         ref={importer}
-        enabled={!editing && !pwOpen && !pkOpen && !intOpen && !backupOpen && !aboutOpen && !keysOpen}
+        enabled={!editing && !pwOpen && !pkOpen && !pushOpen && !intOpen && !backupOpen && !aboutOpen && !keysOpen}
+        images={{ enabled: attachments, upload: (file) => uploadAttachment(dek, file) }}
         onImport={importMany}
         onDone={() => {
           setQuery('')
@@ -719,9 +926,12 @@ export function Notebook({ dek }: { dek: CryptoKey }) {
         onSave={(n) => upsert(n)}
         onClose={closeEditor}
         onDeleteForever={deleteForever}
+        onDuplicate={duplicate}
       />
+      <RenameLabelDialog label={renaming} labels={labels} onClose={() => setRenaming(null)} onRename={renameLabel} />
       <ChangePassphraseDialog open={pwOpen} onOpenChange={setPwOpen} />
       <PasskeysDialog open={pkOpen} onOpenChange={setPkOpen} />
+      <ReminderPushDialog open={pushOpen} onOpenChange={setPushOpen} notes={store.notes} />
       <IntegrationsDialog open={intOpen} onOpenChange={setIntOpen} />
       <BackupDialog open={backupOpen} onOpenChange={setBackupOpen} dek={dek} notes={store.notes} onImport={(found) => importMany(found)} />
       <AboutDialog
@@ -799,7 +1009,22 @@ function Skeleton({ label }: { label: string }) {
   )
 }
 
-function Empty({ view, query, onNew }: { view: View; query: string; onNew: () => void }) {
+/** The views a note is in exactly one of. */
+const PLACES = ['notes', 'archive', 'trash'] as const
+type Place = (typeof PLACES)[number]
+const PLACE_LABEL = { notes: 'nb.foundInNotes', archive: 'nb.foundInArchive', trash: 'nb.foundInTrash' } as const
+
+function inView(n: Note, view: View): boolean {
+  switch (view.kind) {
+    case 'notes': return !n.trashedAt && !n.archived
+    case 'archive': return !n.trashedAt && n.archived
+    case 'trash': return !!n.trashedAt
+    case 'label': return !n.trashedAt && n.labels.includes(view.label)
+    default: return false
+  }
+}
+
+function Empty({ view, query, elsewhere, onGo, onNew }: { view: View; query: string; elsewhere: { kind: Place; n: number }[]; onGo: (kind: Place) => void; onNew: () => void }) {
   const { t } = useI18n()
   const text = query
     ? t('nb.emptySearch', { q: query })
@@ -809,10 +1034,21 @@ function Empty({ view, query, onNew }: { view: View; query: string; onNew: () =>
         ? t('nb.emptyTrash')
         : view.kind === 'label'
           ? t('nb.emptyLabel')
-          : t('nb.emptyNotes')
+          : view.kind === 'reminders'
+            ? t('rem.empty')
+            : t('nb.emptyNotes')
   return (
     <div className="mt-24 flex flex-col items-center gap-4 text-center">
       <p className="max-w-sm text-muted-foreground">{text}</p>
+      {elsewhere.length > 0 && (
+        <div className="flex flex-wrap justify-center gap-2">
+          {elsewhere.map(({ kind, n }) => (
+            <Button key={kind} variant="outline" size="sm" onClick={() => onGo(kind)}>
+              {t(PLACE_LABEL[kind], { n })}
+            </Button>
+          ))}
+        </div>
+      )}
       {!query && view.kind === 'notes' && (
         <>
           <Button variant="outline" onClick={onNew}>

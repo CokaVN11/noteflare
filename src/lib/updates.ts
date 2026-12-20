@@ -12,7 +12,6 @@ export const CHANGELOG = parseChangelog(changelogSource).filter((r) => r.version
 export const REPO_URL = 'https://github.com/homielab/noteflare'
 export const DONATE_URL = 'https://ko-fi.com/homielab'
 export const ISSUES_URL = `${REPO_URL}/issues/new/choose`
-export const UPDATE_GUIDE_URL = `${REPO_URL}#-update`
 
 const SEEN_KEY = 'noteflare:lastSeenVersion'
 

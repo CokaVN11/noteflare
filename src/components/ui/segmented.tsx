@@ -34,8 +34,8 @@ export function Segmented<T extends string>({
     >
       <span
         aria-hidden
-        className="absolute top-0.5 bottom-0.5 left-0.5 rounded bg-surface shadow-sm transition-transform duration-300 ease-[var(--ease-spring)]"
-        style={{ width: `calc((100% - 4px) / ${options.length})`, transform: `translateX(${index * 100}%)` }}
+        className="absolute top-0.5 bottom-0.5 start-0.5 rounded bg-surface shadow-sm transition-transform duration-300 ease-[var(--ease-spring)]"
+        style={{ width: `calc((100% - 4px) / ${options.length})`, transform: `translateX(calc(${index * 100}% * var(--dir)))` }}
       />
       {options.map((o) => (
         <button

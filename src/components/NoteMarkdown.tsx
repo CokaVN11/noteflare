@@ -1,9 +1,11 @@
-import { memo, type ComponentProps } from 'react'
+import { Children, memo, useEffect, useMemo, useRef, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { Markdown, type MarkdownComponents } from '@tanstack/markdown/react'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/i18n'
-import { highlightCode } from '@/lib/highlight'
-import { AttachmentFile, AttachmentImage, attachmentIdOf } from '@/lib/attachments'
+import { fenceLanguages, highlightCode, loadedKey, loadLanguages, onLanguageLoaded } from '@/lib/highlight'
+import { inView } from '@/lib/inView'
+import { keepIndent, splitIndent } from '@/lib/indent'
+import { AttachmentFile, AttachmentImage, attachmentIdOf, attachmentSize } from '@/lib/attachments'
 
 interface Props {
   source: string
@@ -24,9 +26,13 @@ interface Props {
  */
 export const NoteMarkdown = memo(function NoteMarkdown({ source, onToggleTask, className, images = true }: Props) {
   const { t } = useI18n()
+  const shown = useMemo(() => keepIndent(source), [source])
+  const highlighter = useHighlighter(source)
   let taskIndex = 0 // render order matches source order
 
   const components: MarkdownComponents = {
+    p: ({ children, ...props }: ComponentProps<'p'>) => <p {...props}>{withIndent(children)}</p>,
+    li: ({ children, ...props }: ComponentProps<'li'>) => <li {...props}>{withIndent(children)}</li>,
     a: (props: ComponentProps<'a'>) =>
       images && attachmentIdOf(props.href) ? (
         <AttachmentFile id={attachmentIdOf(props.href)!}>{props.children}</AttachmentFile>
@@ -49,7 +55,7 @@ export const NoteMarkdown = memo(function NoteMarkdown({ source, onToggleTask, c
     },
     img: (props: ComponentProps<'img'>) =>
       images && attachmentIdOf(props.src) ? (
-        <AttachmentImage id={attachmentIdOf(props.src)!} alt={props.alt} />
+        <AttachmentImage id={attachmentIdOf(props.src)!} alt={props.alt} width={attachmentSize(props.src)?.w} height={attachmentSize(props.src)?.h} />
       ) : images ? (
         <img {...props} loading="lazy" referrerPolicy="no-referrer" draggable={false} />
       ) : props.alt ? (
@@ -58,10 +64,40 @@ export const NoteMarkdown = memo(function NoteMarkdown({ source, onToggleTask, c
   }
 
   return (
-    <div className={cn('md', className)}>
-      <Markdown components={components} highlighter={highlightCode}>
-        {source}
+    <div ref={highlighter.ref} dir="auto" className={cn('md', className)}>
+      <Markdown components={components} highlighter={highlighter.highlight}>
+        {shown}
       </Markdown>
     </div>
   )
 })
+
+/**
+ * The highlighter for a note, and the ref of its element. The grammars of its code blocks are
+ * fetched once the note comes near the screen; the note renders again when one arrives (a new
+ * `highlight` function), and notes without code never do.
+ */
+function useHighlighter(source: string) {
+  const ref = useRef<HTMLDivElement>(null)
+  const languages = useMemo(() => fenceLanguages(source), [source])
+  const ready = useSyncExternalStore(onLanguageLoaded, () => loadedKey(languages), () => loadedKey(languages))
+  const missing = ready !== languages.map((name) => `${name} `).join('')
+  useEffect(() => {
+    if (!missing || !ref.current) return
+    return inView.watch(ref.current, () => void loadLanguages(languages))
+  }, [missing, languages])
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `ready` is the reason for a new function
+  const highlight = useMemo<typeof highlightCode>(() => (...args) => highlightCode(...args), [ready])
+  return { ref, highlight }
+}
+
+/** Shows the indentation of plain lines as typed (see `keepIndent`). */
+function withIndent(children: ReactNode): ReactNode {
+  return Children.toArray(children).flatMap<ReactNode>((child, i) =>
+    typeof child === 'string'
+      ? splitIndent(child).map((part, j) =>
+          typeof part === 'string' ? part : <span key={`indent-${i}-${j}`} className="indent">{part.indent}</span>,
+        )
+      : [child],
+  )
+}

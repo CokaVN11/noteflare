@@ -6,11 +6,14 @@ import { NoteSync } from './sync/engine'
 import { startLiveSync } from './sync/live'
 import { t } from '../i18n'
 
-export { emptyNote, isEmptyNote, toggleTask, type Note, type NotePatch } from './noteModel'
+export { copyNote, emptyNote, isEmptyNote, noteText, toggleTask, type Note, type NotePatch } from './noteModel'
 export type { SyncStatus, ImportResult } from './sync/engine'
 
 /** How often to retry while offline or with unsynced changes (the `online` event isn't always reliable). */
 const RETRY_MS = 5_000
+
+/** The device-storage warning is shown once per page load, not after every unlock. */
+let storageWarned = false
 
 /**
  * React binding for the offline-first sync engine: notes come from the
@@ -24,6 +27,12 @@ export function useNotes(dek: CryptoKey) {
         onMerged: () => toast(t('store.merged')),
         onRejected: () => toast.error(t('store.saveFailed')),
         onLoadFailed: () => toast.error(t('store.loadFailed')),
+        onStorageFailed: () => {
+          if (storageWarned) return
+          storageWarned = true
+          // Stays until the user closes it: it says their edits are at risk.
+          toast.error(t('store.deviceStorage'), { duration: Infinity, action: { label: t('common.close'), onClick: () => {} } })
+        },
         conflictTitle: (title) => (title ? t('store.conflictCopy', { title }) : t('store.conflictUntitled')),
       }),
     [dek],
@@ -32,7 +41,7 @@ export function useNotes(dek: CryptoKey) {
 
   useEffect(() => {
     void engine.start()
-    const stopLive = startLiveSync(() => void engine.sync())
+    const stopLive = import.meta.env.VITE_DEMO === '1' ? () => {} : startLiveSync(() => void engine.sync())
 
     const onOnline = () => void engine.sync({ reconcile: true })
     const onOffline = () => engine.markOffline()
@@ -42,7 +51,7 @@ export function useNotes(dek: CryptoKey) {
       else engine.flushDirty()
     }
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!engine.hasUnqueuedEdits()) return
+      if (!engine.hasUnsavedEdits()) return
       engine.flushDirty()
       e.preventDefault()
     }

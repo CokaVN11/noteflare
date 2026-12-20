@@ -1,11 +1,12 @@
-import { useRef, useState, type KeyboardEvent } from 'react'
-import { ListChecks, Paperclip } from 'lucide-react'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { ListChecks, Paperclip, SquareCode } from 'lucide-react'
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Segmented } from '@/components/ui/segmented'
 import { Tooltip } from '@/components/ui/tooltip'
-import { continueList, indentLines, toggleChecklist, type Edit } from '@/lib/editing'
+import { continueList, inCodeBlock, indentLines, toggleChecklist, toggleCodeBlock, type Edit } from '@/lib/editing'
+import { fencePasted, planPaste } from '@/lib/paste'
 import { isEmptyNote, toggleTask, type Note, type NotePatch } from '@/lib/notes'
 import { contentChanged } from '@/lib/noteModel'
 import { noteDates } from '@/lib/crypto'
@@ -13,7 +14,9 @@ import { supportsViewTransitions, VT_CLASS } from '@/lib/motion'
 import { dateLocale, useI18n } from '@/i18n'
 import { NoteMarkdown } from './NoteMarkdown'
 import { NoteActions, PinButton } from './NoteActions'
+import { ReminderMenu } from './ReminderMenu'
 import { LabelMenu } from './LabelMenu'
+import { ImagePlaceholder } from './ImagePlaceholder'
 import { colorVar } from './noteColors'
 import { AttachmentError, uploadAttachment, useAttachments } from '@/lib/attachments'
 
@@ -27,12 +30,13 @@ interface Props {
   onSave: (note: Note) => void
   onClose: (note: Note) => void
   onDeleteForever: (id: string) => void
+  onDuplicate: (note: Note) => void
 }
 
 /** Existing notes with text open in reading mode; new and empty ones open for typing. */
 const opensInPreview = (note: Note | null) => !!note?.body && note.version > 0
 
-export function NoteEditor({ note, transitionName, allLabels, saveState, onSave, onClose, onDeleteForever }: Props) {
+export function NoteEditor({ note, transitionName, allLabels, saveState, onSave, onClose, onDeleteForever, onDuplicate }: Props) {
   const { t } = useI18n()
   const [draft, setDraft] = useState<Note | null>(note)
   const [preview, setPreview] = useState(() => opensInPreview(note))
@@ -48,6 +52,15 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
   const bodyRef = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const attachments = useAttachments()
+  const [uploads, setUploads] = useState<{ key: string; name: string; preview?: string; progress: number; controller: AbortController }[]>([])
+  const running = useRef(new Set<AbortController>())
+  // Closing the note (or switching to another) cancels what is still uploading.
+  useEffect(
+    () => () => {
+      for (const c of running.current) c.abort()
+    },
+    [draftId],
+  )
   // The newest draft, for work that finishes after an await (uploads).
   const draftRef = useRef<Note | null>(note)
   draftRef.current = draft
@@ -65,7 +78,8 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
     if (mode === 'edit') focusBody()
   }
 
-  const checklist = () => {
+  /** A toolbar button that edits the body; from the preview it switches to editing and works on a new last line. */
+  const toolbarEdit = (edit: (value: string, start: number, end: number) => Edit) => {
     const el = bodyRef.current
     if (preview || !el) {
       setPreview(false)
@@ -74,15 +88,17 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
         if (!t) return
         t.focus()
         t.setSelectionRange(t.value.length, t.value.length)
-        // Start a new checklist item below existing text rather than converting the last line.
+        // Start a new checklist item or code block below existing text rather than converting the last line.
         const v = t.value
         if (v && !v.endsWith('\n')) applyTo(t, { from: v.length, to: v.length, text: '\n', selStart: v.length + 1, selEnd: v.length + 1 })
-        applyTo(t, toggleChecklist(t.value, t.selectionStart, t.selectionEnd))
+        applyTo(t, edit(t.value, t.selectionStart, t.selectionEnd))
       })
       return
     }
-    applyTo(el, toggleChecklist(el.value, el.selectionStart, el.selectionEnd))
+    applyTo(el, edit(el.value, el.selectionStart, el.selectionEnd))
   }
+  const checklist = () => toolbarEdit(toggleChecklist)
+  const codeBlock = () => toolbarEdit(toggleCodeBlock)
 
   const onBodyKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget
@@ -131,10 +147,23 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
   /** Encrypt and upload files, then put their Markdown at the cursor (or at the end, in reading mode). */
   const addFiles = async (files: File[]) => {
     if (!attachments || !files.length) return
-    for (const file of files) {
-      const id = toast.loading(t('att.uploading'))
+    const entries = files.map((file) => ({
+      file,
+      key: crypto.randomUUID(),
+      name: file.name,
+      preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+      progress: 0,
+      controller: new AbortController(),
+    }))
+    for (const e of entries) running.current.add(e.controller)
+    setUploads((list) => [...list, ...entries.map(({ file: _file, ...tile }) => tile)])
+    for (const { file, key, preview, controller } of entries) {
       try {
-        const markdown = await uploadAttachment(attachments.dek, file)
+        if (controller.signal.aborted) continue
+        const markdown = await uploadAttachment(attachments.dek, file, {
+          signal: controller.signal,
+          onProgress: (progress) => setUploads((list) => list.map((u) => (u.key === key ? { ...u, progress } : u))),
+        })
         const el = bodyRef.current
         if (el) {
           const at = el.selectionStart
@@ -145,13 +174,17 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
           const body = draftRef.current?.body ?? ''
           change({ body: body.trim() ? `${body.replace(/\s+$/, '')}\n\n${markdown}\n` : `${markdown}\n` })
         }
-        toast.success(t('att.added'), { id })
+        toast.success(t('att.added'))
       } catch (err) {
-        toast.error(err instanceof AttachmentError ? t('att.tooLarge') : t('att.failed'), { id })
+        if (err instanceof DOMException && err.name === 'AbortError') continue
+        toast.error(err instanceof AttachmentError ? t('att.tooLarge') : t('att.failed'))
+      } finally {
+        running.current.delete(controller)
+        setUploads((list) => list.filter((u) => u.key !== key))
+        if (preview) URL.revokeObjectURL(preview)
       }
     }
   }
-  const imagesOf = (list: FileList | null | undefined) => Array.from(list ?? []).filter((f) => f.type.startsWith('image/'))
 
   const edited = new Date(noteDates(draft).updatedAt).toLocaleString(dateLocale(), {
     hour: '2-digit',
@@ -190,6 +223,7 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
 
         <div className="flex items-start gap-2 px-5 pt-4">
           <input
+            dir="auto"
             value={draft.title}
             onChange={(e) => change({ title: e.target.value })}
             onKeyDown={(e) => {
@@ -205,7 +239,7 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
           />
           <PinButton note={draft} onChange={(p) => change(p)} />
           {/* Phones: Done sits at the top, where the thumb and the eye already are. */}
-          <Button variant="ghost" size="sm" className="-mr-2 font-semibold sm:hidden" onClick={() => onClose(draft)}>
+          <Button variant="ghost" size="sm" className="-me-2 font-semibold sm:hidden" onClick={() => onClose(draft)}>
             {t('ed.done')}
           </Button>
         </div>
@@ -245,13 +279,34 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
           ) : (
             <textarea
               key="edit"
+              dir="auto"
               ref={bodyRef}
               onKeyDown={onBodyKey}
               onPaste={(e) => {
-                const images = imagesOf(e.clipboardData.files)
-                if (!canAttach || !images.length) return
+                const cd = e.clipboardData
+                const area = e.currentTarget
+                const plan = planPaste({
+                  files: Array.from(cd.files),
+                  types: Array.from(cd.types),
+                  text: cd.getData('text/plain'),
+                  canAttach,
+                  inCode: inCodeBlock(area.value, area.selectionStart, area.selectionEnd),
+                })
+                if (plan.kind === 'native') return
                 e.preventDefault()
-                void addFiles(images)
+                if (plan.kind === 'code') {
+                  // Two edits: the paste as it is, then the code block around it, so one undo gives the plain paste back.
+                  const at = area.selectionStart
+                  applyTo(area, { from: at, to: area.selectionEnd, text: plan.text, selStart: at + plan.text.length, selEnd: at + plan.text.length })
+                  applyTo(area, fencePasted(area.value, at, plan.text))
+                  return
+                }
+                if (plan.text) {
+                  const el = e.currentTarget
+                  const at = el.selectionStart
+                  applyTo(el, { from: at, to: el.selectionEnd, text: plan.text, selStart: at + plan.text.length, selEnd: at + plan.text.length })
+                }
+                void addFiles(plan.images)
               }}
               aria-keyshortcuts="Control+Enter Meta+Enter Control+Shift+L Meta+Shift+L"
               autoFocus={isNew}
@@ -263,6 +318,12 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
             />
           )}
         </div>
+
+        {draft.reminder && !draft.trashedAt && (
+          <div className="flex flex-wrap gap-1.5 px-5 pb-2">
+            <ReminderMenu note={draft} onChange={change} variant="chip" />
+          </div>
+        )}
 
         {draft.labels.length > 0 && (
           <ul className="flex flex-wrap gap-1.5 px-5 pb-2">
@@ -281,17 +342,40 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
           </ul>
         )}
 
+        {uploads.length > 0 && (
+          <div className="flex flex-wrap gap-2 px-5 pb-2">
+            {uploads.map((u) => (
+              <ImagePlaceholder
+                key={u.key}
+                state="uploading"
+                alt={u.name}
+                preview={u.preview}
+                progress={u.progress}
+                onCancel={() => u.controller.abort()}
+              />
+            ))}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center gap-0.5 px-3 pb-3 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:[scrollbar-width:none] max-sm:border-t max-sm:border-foreground/10 max-sm:pt-2 max-sm:pb-[calc(0.75rem+env(safe-area-inset-bottom))] [html[data-keyboard=open]_&]:pb-2">
           {!draft.trashedAt && <LabelMenu value={draft.labels} allLabels={allLabels} onChange={(labels) => change({ labels })} />}
           <NoteActions
             note={draft}
             onChange={(p) => change(p, 'trashedAt' in p || 'archived' in p)}
             onDeleteForever={() => onDeleteForever(draft.id)}
+            onDuplicate={() => onDuplicate(draft)}
           />
           {!draft.trashedAt && (
             <Tooltip label={t('ed.checklist')}>
               <Button variant="ghost" size="icon-sm" aria-label={t('ed.checklist')} aria-keyshortcuts="Control+Shift+L" onClick={checklist}>
                 <ListChecks />
+              </Button>
+            </Tooltip>
+          )}
+          {!draft.trashedAt && (
+            <Tooltip label={t('ed.codeBlock')}>
+              <Button variant="ghost" size="icon-sm" aria-label={t('ed.codeBlock')} onClick={codeBlock}>
+                <SquareCode />
               </Button>
             </Tooltip>
           )}
@@ -316,7 +400,7 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
             </>
           )}
           <Segmented
-            className="ml-1 shrink-0 max-sm:ml-auto"
+            className="ms-1 shrink-0 max-sm:ms-auto"
             label={t('ed.mode')}
             value={preview ? 'preview' : 'edit'}
             onChange={edit}
@@ -325,7 +409,7 @@ export function NoteEditor({ note, transitionName, allLabels, saveState, onSave,
               { value: 'preview', label: t('ed.preview') },
             ]}
           />
-          <span className="ml-auto px-2 text-xs text-muted-foreground max-sm:hidden" aria-live="polite">
+          <span className="ms-auto px-2 text-xs text-muted-foreground max-sm:hidden" aria-live="polite">
             {status}
           </span>
           <Button variant="ghost" size="sm" className="max-sm:hidden" onClick={() => onClose(draft)}>

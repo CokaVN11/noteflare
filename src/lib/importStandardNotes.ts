@@ -3,7 +3,7 @@
  * Notes and the tags that reference them are read; an encrypted backup (item content is a
  * string) has no readable notes and yields nothing.
  */
-import { validDate, type ParsedNote } from './importMarkdown'
+import { validDate, type ParsedNote } from './importFiles'
 
 const MAX_LABEL = 40
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { applyBackground, readBackground, saveBackground, type BackgroundId } from '@/lib/background'
 
 type Theme = 'light' | 'dark' | 'system'
 
@@ -12,16 +13,17 @@ function read(): Theme {
 
 export function useTheme() {
   const [theme, setTheme] = useState<Theme>(read)
+  const [background, setBackground] = useState<BackgroundId>(readBackground)
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const apply = () => {
       const dark = theme === 'dark' || (theme === 'system' && mq.matches)
       document.documentElement.classList.toggle('dark', dark)
-      // Match the phone's status bar / browser chrome to the app background.
-      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#18181a' : '#f7f6f4')
+      applyBackground(background, dark)
     }
     apply()
+    saveBackground(background)
     try {
       localStorage.setItem('theme', theme)
     } catch {
@@ -29,7 +31,7 @@ export function useTheme() {
     }
     mq.addEventListener('change', apply)
     return () => mq.removeEventListener('change', apply)
-  }, [theme])
+  }, [theme, background])
 
-  return { theme, setTheme }
+  return { theme, setTheme, background, setBackground }
 }

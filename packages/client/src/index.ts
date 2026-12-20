@@ -4,3 +4,5 @@ export { NOTE_COLORS, WrongSecretError, UnsafeKdfError, noteDates } from './cryp
 export type { NoteColor, NotePayload } from './crypto.js'
 export { mergeNotes, mergeText, mergeSet } from './merge.js'
 export type * from './protocol.js'
+export { foldText, searchTerms, noteMatches } from './search.js'
+export type { Searchable } from './search.js'

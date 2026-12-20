@@ -13,6 +13,10 @@
  * carry dark ink (6.7:1) and orange text uses a deeper shade (--link, 4.75:1).
  * Note colors are soft paper tints, each with its own dark variant.
  */
+/* 1 in left-to-right languages, -1 in right-to-left ones: for transforms that move along the reading direction. */
+:root { --dir: 1; }
+[dir='rtl'] { --dir: -1; }
+
 :root {
   --background: #f7f6f4;
   --foreground: #1c1b1a;
@@ -151,6 +155,19 @@
   break-inside: avoid;
   margin-bottom: 1rem;
 }
+/* Off-screen cards skip rendering once their real size is known (src/lib/offscreen.ts). */
+[data-note] {
+  contain-intrinsic-size: auto 12rem;
+}
+[data-note][data-sized] {
+  content-visibility: auto;
+}
+
+/* Search matches on the cards (lib/searchMarks.ts). */
+::highlight(search) {
+  background-color: #fde047;
+  color: #1c1917;
+}
 
 /* Markdown inside notes — compact enough for small cards */
 .md {
@@ -160,6 +177,17 @@
 }
 .md > * + * {
   margin-top: 0.5em;
+}
+/* A single newline shows as a line break (like Keep), and copying keeps it. Markdown
+   has no option for this: the renderer keeps soft breaks as "\n" in the text. */
+.md p,
+.md li {
+  white-space: pre-line;
+}
+/* Spaces and tabs a plain line starts with, kept as typed (src/lib/indent.ts). */
+.md .indent {
+  white-space: pre;
+  tab-size: 4;
 }
 .md h1,
 .md h2,
@@ -179,7 +207,7 @@
 }
 .md ul,
 .md ol {
-  padding-left: 1.25em;
+  padding-inline-start: 1.25em;
 }
 .md ul { list-style: disc; }
 .md ol { list-style: decimal; }
@@ -187,15 +215,15 @@
 .md li:has(> input[type='checkbox']),
 .md li:has(> p > input[type='checkbox']) {
   list-style: none;
-  margin-left: -1.25em;
+  margin-inline-start: -1.25em;
 }
 .md li:has(> input:checked) {
   color: var(--muted-foreground);
   text-decoration: line-through;
 }
 .md blockquote {
-  border-left: 3px solid color-mix(in oklab, var(--foreground) 22%, transparent);
-  padding-left: 0.75em;
+  border-inline-start: 3px solid color-mix(in oklab, var(--foreground) 22%, transparent);
+  padding-inline-start: 0.75em;
   color: var(--muted-foreground);
 }
 .md code {
@@ -294,7 +322,7 @@
 .md td {
   border: 1px solid color-mix(in oklab, var(--foreground) 15%, transparent);
   padding: 0.25em 0.5em;
-  text-align: left;
+  text-align: start;
 }
 .md hr {
   border: 0;
@@ -302,6 +330,7 @@
 }
 .md img {
   max-width: 100%;
+  height: auto;
   border-radius: 6px;
 }
 
@@ -404,6 +433,11 @@
   from { opacity: 0; transform: scale(0.94); filter: blur(4px); }
 }
 
+/* A card is named only while `transition()` marks it (on or near the screen): each name is a snapshot. */
+[data-note][data-vt] {
+  view-transition-name: var(--vt);
+}
+
 /* Theme switch (themeTransition): one snapshot, revealed in a circle */
 .theme-vt * {
   view-transition-name: none !important;
@@ -421,6 +455,9 @@
   background: linear-gradient(100deg, var(--surface) 30%, color-mix(in oklab, var(--surface), var(--foreground) 5%) 50%, var(--surface) 70%);
   background-size: 250% 100%;
   animation: shimmer 1.6s ease-in-out infinite;
+}
+.skeleton-flat {
+  margin-bottom: 0;
 }
 @keyframes shimmer {
   from { background-position: 100% 0; }

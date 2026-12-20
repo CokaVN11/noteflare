@@ -34,7 +34,7 @@ function Frame({ children }: { children: ReactNode }) {
       <CipherWall />
       <div className="relative w-full max-w-md animate-in fade-in-0 slide-in-from-bottom-2 duration-500">
         <div className="mb-8 flex items-center gap-2.5">
-          <img src="/favicon.svg" alt="" className="size-8" />
+          <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="size-8" />
           <span className="text-lg font-semibold tracking-tight">NoteFlare</span>
         </div>
         {children}
@@ -120,7 +120,7 @@ export function AccessSetupScreen() {
       setDone(true)
     } catch (err) {
       const body = err instanceof ApiError ? (err.body as { error?: string; detail?: string } | null) : null
-      const known = ['bad_request', 'invalid_token', 'not_owner', 'zero_trust', 'cloudflare', 'already_set_up']
+      const known = ['bad_request', 'invalid_token', 'not_owner', 'zero_trust', 'cloudflare', 'no_database', 'already_set_up']
       const message = body?.error && known.includes(body.error) ? t(`access.err.${body.error}` as MessageKey) : t('access.failed')
       setError(body?.detail ? `${message} (${body.detail})` : message)
     } finally {
@@ -301,6 +301,8 @@ function LockedFlow() {
   const [next, setNext] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [remember, setRemember] = useState(false)
+  const rememberId = useId()
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -309,11 +311,11 @@ function LockedFlow() {
     try {
       if (mode === 'pass') {
         if (!pass) throw new InputError(t('unlock.enterPassphrase'))
-        await unlock(pass)
+        await unlock(pass, remember)
       } else {
         if (!code.trim()) throw new InputError(t('unlock.enterRecoveryCode'))
         if (next.length < MIN_PASSPHRASE) throw new InputError(t('unlock.newTooShort', { n: MIN_PASSPHRASE }))
-        await recover(code, next)
+        await recover(code, next, remember)
       }
     } catch (err) {
       setError(err instanceof InputError ? err.message : messageOf(err))
@@ -325,7 +327,7 @@ function LockedFlow() {
     setBusy(true)
     setError(null)
     try {
-      await unlockWithPasskey()
+      await unlockWithPasskey(remember)
     } catch (err) {
       if (!(err instanceof PasskeyCancelledError)) setError(t('unlock.passkeyFailed'))
       setBusy(false)
@@ -372,6 +374,24 @@ function LockedFlow() {
               onChange={(e) => setNext(e.target.value)}
             />
           </>
+        )}
+        {/* The demo always opens unlocked; nothing to remember there. */}
+        {import.meta.env.VITE_DEMO !== '1' && (
+          <div className="grid gap-1">
+            <label className="flex items-start gap-3 text-sm">
+              <input
+                type="checkbox"
+                checked={remember}
+                onChange={(e) => setRemember(e.target.checked)}
+                aria-describedby={`${rememberId}-hint`}
+                className="mt-0.5 size-4 accent-[var(--primary)]"
+              />
+              {t('unlock.remember')}
+            </label>
+            <p id={`${rememberId}-hint`} className="ps-7 text-sm text-muted-foreground">
+              {t('unlock.rememberHint')}
+            </p>
+          </div>
         )}
         {error && <ErrorText>{error}</ErrorText>}
         <Button size="lg" type="submit" disabled={busy}>

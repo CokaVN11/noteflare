@@ -67,6 +67,7 @@ const notes = await nf.list()                       // decrypted, pinned first
 const note = await nf.create({ title: 'Groceries', body: '- [ ] milk', labels: ['home'] })
 await nf.append(note.id, '- [ ] eggs')              // safe even if another device edits at the same time
 await nf.update(note.id, (n) => ({ body: n.body.replace('- [ ] milk', '- [x] milk') }))
+// Reminders: set `reminder: Date.now() + 3600_000` (ms) on create/update; pass `reminder: null` on update to clear
 
 // Editor-style clients: save a whole note, merged with changes made elsewhere
 try {
@@ -80,7 +81,7 @@ try {
 |---|---|
 | `me()` | Account email, and whether the token can write |
 | `unlock(passphrase)` / `unlockWithRecoveryCode(code)` / `lock()` | Derive or forget the key |
-| `list({ archived?, trashed?, label? })` | All notes, decrypted |
+| `list({ archived?, trashed?, label?, query? })` | All notes, decrypted. `query` keeps the notes that contain every word, in any order, ignoring case and accents |
 | `get(id)` | One note |
 | `create(input)` | New note |
 | `update(id, patch \| note => patch)` | Change fields; re-applied to the latest copy if someone else saved first |
@@ -110,7 +111,7 @@ It asks for the passphrase, or reads `NOTEFLARE_PASSPHRASE`. `noteflare help` li
 
 Tools:
 
-- `search_notes`: find notes by text or label; returns titles and snippets.
+- `search_notes`: find notes by text or label (every word, any order; case and accents ignored); returns titles and snippets.
 - `get_note`: read one note in full.
 - `create_note`: create a note.
 - `append_to_note`: add text to the end of a note.
@@ -209,6 +210,8 @@ never sent automatically by browsers, so this is safe).
 | GET | `/backups` | read | `{ "backups": [{ "date": "2026-11-16", "size": 12345 }] }`, newest first; empty without the R2 binding |
 | GET | `/backups/{date}` | read | One daily backup (`YYYY-MM-DD`): the encrypted JSON file the app exports. `501` without the R2 binding |
 
+Reminder notifications for a closed app are also managed by the web app only (`/api/push/*`, Access session; tokens get `403`). A reminder set through the API is inside the ciphertext like the rest of the note; a device that has those notifications on tells the server its time the next time it syncs.
+
 Shared links are managed by the web app only (`/api/shares`, Access session; tokens get `403`). Their public side, `GET /api/share/{id}`, needs no auth and returns only `{ ciphertext, iv, expiresAt }`, or `404` when the link is revoked, expired or its note is in the trash.
 
 A note as stored on the server:
@@ -235,7 +238,7 @@ To write, send the same fields except `id`, `version`, `createdAt` and
 
 Deployments with an R2 bucket bound as `ATTACHMENTS` can store encrypted images and files; `/me` reports this as `attachments: true`, and the blob routes answer `501 attachments_disabled` otherwise.
 
-A note refers to an image as ordinary Markdown, `![alt](/api/blobs/<id>)`. The blob is `iv (12 bytes) || AES-256-GCM ciphertext` under the data key with AAD `blob:<id>`. The plaintext is one byte with the length of the MIME type, the MIME type, then the image bytes, so the server never learns the file type. Clients show `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `image/avif` only.
+A note refers to an image as ordinary Markdown, `![alt](/api/blobs/<id>)`. The link may end with `#w=<width>&h=<height>` (pixels): the app writes it for new uploads so the box is reserved before the image loads. It never reaches the server, is optional, and readers ignore keys they don't know; the SDK's `uploadAttachment` leaves it out. The app may also add `&t=<id>`: the id of the image's thumbnail, a second blob in the same format holding a small version (longest side 400 px). A client that deletes an image's blob should delete the blob `t` names too; one that ignores `t` loses nothing. The blob is `iv (12 bytes) || AES-256-GCM ciphertext` under the data key with AAD `blob:<id>`. The plaintext is one byte with the length of the MIME type, the MIME type, then the image bytes, so the server never learns the file type. Clients show `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `image/avif` only.
 
 Any other file is a link, `[report.pdf (1.2 MB)](/api/blobs/<id>)`, which the app shows as a chip that downloads it. Same encryption; the plaintext is a zero byte, the length of a header (2 bytes, big endian), the header as UTF-8 JSON `{"name": "report.pdf", "type": "application/pdf"}`, then the file bytes, so the name and type stay hidden too. An image plaintext never starts with a zero byte. Treat the name and type as untrusted: save the file, do not render it.
 
@@ -293,11 +296,12 @@ and unwrap `recoveryDek` the same way.
 
 **Notes**
 
-- Plaintext: UTF-8 JSON `{"title": string, "body": string, "color": string, "labels": string[]}`.
+- Plaintext: UTF-8 JSON `{"title": string, "body": string, "color": string, "labels": string[], "reminder"?: number (ms)}`.
   `body` is Markdown. `color` is one of `default, sand, sage, sky, lilac, rose, clay, slate`.
   Optional `importedCreatedAt` / `importedUpdatedAt` (ms since epoch): the dates a note had in the app it was imported from.
   Show them instead of the row's `createdAt` / `updatedAt` when present (the SDK's `noteDates(note)` does this), and drop
   `importedUpdatedAt` when you change the note's content. Readers that don't know them can ignore them. Never use them as a sync cursor.
+  Write back any other top-level key unchanged when you save: newer versions add fields, and dropping them loses data. The SDK keeps them in `note.extra`.
 - `ciphertext = AES-256-GCM(key = DEK, iv = 12 random bytes, AAD = "note:" + id)`, base64, with the tag appended.
 - Use a **new random IV for every write**. Never reuse one.
 - The AAD binds the ciphertext to the note id, so content can't be moved between notes.

@@ -4,6 +4,128 @@ All notable changes to NoteFlare are recorded here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-19
+
+### Added
+
+- A Code block button in the editor wraps the selected lines in a code block, or unwraps them. Pasted code goes into a code block by itself; undo once for the plain text.
+- Search ignores accents and case ("ghi chu" finds "ghi chú", "d" finds "đ") and finds several words in any order.
+- Search matches are highlighted on the cards, and a card shows the matching line when it is further down the note.
+- When a search finds nothing in the current view, it says how many notes match in Notes, Archive or Trash, with a button to go there.
+- SDK: `list({ query })`; the MCP `search_notes` tool matches the same way as the app.
+- Arabic (العربية), with the whole app laid out right to left. NoteFlare picks it for Arabic browsers, or choose it in the account menu. Thanks to @A-AL-ANAZI for the translation.
+- Notes written in a right-to-left language read correctly in any interface language, and the other way round.
+
+### Changed
+
+- NoteFlare opens faster, and a notebook with hundreds of notes no longer freezes when you unlock it: the first notes show at once and the rest follow.
+
+### Fixed
+
+- When the server can't be reached, the sync status now says so, shows how many changes are waiting and offers Retry, instead of "Encrypting…" forever.
+- NoteFlare warns you when this device can't store your edits (storage full or blocked), and keeps syncing them while the tab is open.
+- Notes that can't be opened on a device are now counted on the board instead of quietly missing. Nothing is deleted.
+- If the app crashes, you get a message with a Reload button instead of a blank page.
+- Lines that start with spaces or tabs keep their indentation in the note view, and Copy text keeps it too.
+
+## [0.16.0] - 2026-12-17
+
+### Changed
+
+- The copy button on a note now copies its text to the clipboard; "Make a copy" moved to the open note's toolbar.
+
+## [0.15.0] - 2026-12-13
+
+### Fixed
+
+- "How to update" opens the update guide again, in Vietnamese when the app is, and the update badge in the menu no longer squeezes its label.
+
+## [0.14.0] - 2026-12-13
+
+### Changed
+
+- Under-the-hood updates keep your NoteFlare server fresh, fast and secure. Nothing to relearn.
+
+## [0.13.0] - 2026-12-12
+
+### Added
+
+- Japanese UI. NoteFlare now picks 日本語 automatically for Japanese browsers, and it can also be selected from the account menu. Shared-link pages and the demo banner are translated too.
+- Choose how long NoteFlare stays unlocked when you're not using it: 5 minutes to 4 hours, or until you close it.
+- Skip the passphrase on your own devices with "Remember on this device"; Lock or "Forget this device" asks for it again.
+- Pick a background color for the app (warm, gray, blue, green, rose) in light and dark.
+
+## [0.12.1] - 2026-12-07
+
+### Fixed
+
+- Line breaks in a note now show in the note view and on cards, so pasted multi-line text (an SQL query, an address, a poem) keeps its lines, and copying it from the view gives them back. To keep indentation as well, put the text in a fenced code block (```).
+
+## [0.12.0] - 2026-12-04
+
+### Fixed
+
+- Pasting text together with images now keeps the text and attaches the images; a paste from Word or Excel gives you the text instead of a picture of it.
+
+## [0.11.0] - 2026-11-27
+
+### Added
+
+- Simplified Chinese UI. NoteFlare now picks 简体中文 automatically for Chinese browsers, and it can also be selected from the account menu.
+- Get reminder notifications when NoteFlare is closed: turn on **Notify me when the app is closed** under Reminder notifications in the account menu, on each device you want. It is off by default; on iPhone and iPad, add NoteFlare to the Home Screen first.
+
+## [0.10.0] - 2026-11-19
+
+### Changed
+
+- Editing a note in this version keeps whatever a newer version of NoteFlare added to it.
+
+### Fixed
+
+- The Update NoteFlare workflow no longer stops with "The update could not be merged automatically" when a new version changes a file your copy doesn't have, such as the workflow files the Deploy button leaves out.
+
+## [0.9.0] - 2026-11-19
+
+### Added
+
+- Set a reminder on a note: NoteFlare lists it under Reminders and tells you when it's due while the app is open.
+- A live demo you can try in your browser, with sample notes and nothing to deploy.
+
+### Changed
+
+- The account menu is shorter: Import and Language each open from one row.
+- Share links are about half as long, and just as private. Links you've already sent keep working.
+
+### Fixed
+
+- Menus taller than the screen now scroll, so Lock and Sign out are always within reach on a phone or a small window.
+
+## [0.8.0] - 2026-11-18
+
+### Added
+
+- Google Keep import now brings your images: drop the Keep folder or the Takeout .zip with image storage turned on. Without it, notes import as before and you're told how many images were skipped.
+- Images: a gallery of every image in your notes, with a Files tab for other attachments. Search it or filter by label, then jump straight to the note.
+- Rename or delete a label everywhere at once: open the label, then **Edit label**. Renaming to a label that exists merges the two.
+- Make a copy of a note from its menu.
+- Images you've already seen now show offline, and aren't downloaded again each time you open the app.
+
+### Changed
+
+- Images now say what's wrong: offline, deleted, storage turned off or can't be decrypted — with Retry when the connection hiccups, and no more jumping text while they load.
+- Uploads show a preview with progress and a Cancel button.
+
+### Fixed
+
+- Boards with hundreds of notes are quick again: opening a note, typing in it and closing it no longer lag.
+- First-run login setup no longer fails with “Check your connection” when the database migrations weren't applied. It now says so and tells you how to fix it: run `bun run db:migrate:remote`, or deploy again.
+
+## [0.7.0] - 2026-11-17
+
+### Added
+
+- Label several notes at once: tap Select, pick your notes, then add or remove a label for all of them. One Undo puts everything back.
+
 ## [0.6.0] - 2026-11-17
 
 ### Changed
@@ -125,7 +247,19 @@ First public release.
 - One-click Deploy to Cloudflare button; D1 is created automatically.
 - Runs on the Workers and D1 free tiers.
 
-[Unreleased]: https://github.com/homielab/noteflare/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/homielab/noteflare/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/homielab/noteflare/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/homielab/noteflare/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/homielab/noteflare/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/homielab/noteflare/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/homielab/noteflare/compare/v0.12.1...v0.13.0
+[0.12.1]: https://github.com/homielab/noteflare/compare/v0.12.0...v0.12.1
+[0.12.0]: https://github.com/homielab/noteflare/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/homielab/noteflare/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/homielab/noteflare/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/homielab/noteflare/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/homielab/noteflare/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/homielab/noteflare/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/homielab/noteflare/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/homielab/noteflare/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/homielab/noteflare/compare/v0.3.0...v0.4.0

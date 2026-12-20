@@ -1,18 +1,19 @@
 import 'fake-indexeddb/auto'
 import { readFileSync } from 'node:fs'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BatchNoteItem, EncryptedNote, PutNoteBody } from '../shared/types'
 import { ApiError } from '../src/lib/api'
 import { decryptNote, encryptNote } from '../src/lib/crypto'
 import { emptyNote } from '../src/lib/noteModel'
 import { parseSimplenote } from '../src/lib/importSimplenote'
+import type { ParsedNote } from '../src/lib/importMarkdown'
 import { createLocalStore, type LocalStore } from '../src/lib/sync/localStore'
 import { NoteSync, type SyncApi } from '../src/lib/sync/engine'
 
 /** In-memory server with the same version semantics as worker/index.ts. */
 class FakeServer implements SyncApi {
   rows = new Map<string, EncryptedNote>()
-  mode: 'up' | 'offline' | 'expired' = 'up'
+  mode: 'up' | 'offline' | 'expired' | 'down' = 'up'
   clock = 1_000
   /** When set, putNote waits for this promise before answering. */
   gate: Promise<void> | null = null
@@ -20,6 +21,7 @@ class FakeServer implements SyncApi {
   private check() {
     if (this.mode === 'offline') throw new TypeError('Failed to fetch')
     if (this.mode === 'expired') throw new ApiError(401, null)
+    if (this.mode === 'down') throw new ApiError(503, null)
   }
   async listNotes(since: number) {
     this.check()
@@ -72,6 +74,7 @@ const hooks = {
   onMerged: () => events.push('merged'),
   onRejected: () => events.push('rejected'),
   onLoadFailed: () => events.push('loadFailed'),
+  onStorageFailed: () => events.push('storageFailed'),
   conflictTitle: (t: string) => `${t} (conflict copy)`,
 }
 
@@ -222,6 +225,36 @@ describe('offline-first sync', () => {
     expect(e.getSnapshot().status.pending).toBe(0)
   })
 
+  it('syncs reminders between two devices and merges concurrent body edits with reminders', async () => {
+    const a = newEngine()
+    await a.start()
+    const note = { ...emptyNote(), title: 'Meeting', body: 'prep slides', reminder: 1_700_000_000_000 }
+    a.upsert(note, { immediate: true })
+    await settle(a)
+
+    const storeB = createLocalStore(`db-${++dbCount}`)
+    const b = new NoteSync(dek, server, storeB, hooks)
+    await b.start()
+    await settle(b)
+    expect(b.getSnapshot().notes.get(note.id)?.reminder).toBe(1_700_000_000_000)
+
+    server.mode = 'offline'
+    b.update(note.id, { body: 'prep slides and demo' }, { immediate: true })
+    await settle(b)
+
+    server.mode = 'up'
+    const newRem = 1_800_000_000_000
+    a.update(note.id, { reminder: newRem }, { immediate: true })
+    await settle(a)
+
+    await b.sync({ reconcile: true })
+    await settle(b)
+
+    const mergedB = b.getSnapshot().notes.get(note.id)!
+    expect(mergedB.body).toBe('prep slides and demo')
+    expect(mergedB.reminder).toBe(newRem)
+  })
+
   it('merges after a restart too (the base survives in the device cache)', async () => {
     const a = newEngine()
     await a.start()
@@ -357,6 +390,31 @@ describe('offline-first sync', () => {
   })
 })
 
+describe('opening a notebook from the device cache', () => {
+  it('shows the same notes in the same order as the cache holds them, without the ones queued for deletion', async () => {
+    const a = newEngine()
+    await a.start()
+    const notes = Array.from({ length: 40 }, (_, i) => ({ ...emptyNote(), title: `Note ${i}`, position: i }))
+    for (const note of notes) a.upsert(note, { immediate: true })
+    await settle(a)
+    server.mode = 'offline'
+    await a.destroy(notes[7].id)
+    a.update(notes[3].id, { title: 'Edited offline' }, { immediate: true })
+    await settle(a)
+    a.stop()
+
+    const cached = (await store.allNotes()).map((row) => row.id).filter((id) => id !== notes[7].id)
+    const b = newEngine()
+    await b.start()
+    const opened = b.getSnapshot().notes
+    expect([...opened.keys()]).toEqual(cached)
+    expect(opened.size).toBe(39)
+    expect(opened.get(notes[3].id)!.title).toBe('Edited offline')
+    for (const note of notes) if (note.id !== notes[7].id && note.id !== notes[3].id) expect(opened.get(note.id)!.title).toBe(note.title)
+    b.stop()
+  })
+})
+
 describe('original dates of imported notes', () => {
   it('keeps them encrypted, syncs them to another device and drops the edit date on the first edit', async () => {
     const a = newEngine()
@@ -398,6 +456,41 @@ describe('re-importing an export', () => {
     expect(await e.importMany(parsed)).toMatchObject({ created: 2, duplicates: 0 })
     expect(await e.importMany(parseSimplenote('notes.json', raw)!)).toMatchObject({ created: 0, queued: 0, duplicates: 2 })
   })
+
+  it('calls attach only with fresh notes and imports what it returns', async () => {
+    const e = newEngine()
+    await e.start()
+    const parsed: ParsedNote[] = [
+      {
+        title: 'one',
+        body: 'body one',
+        color: 'default',
+        labels: [],
+        pinned: false,
+        archived: false,
+        modifiedAt: 1,
+        sourcePath: 'one.json',
+        images: [{ name: 'pic.png', type: 'image/png' }],
+      },
+    ]
+    const attach = vi.fn(async (fresh: ParsedNote[]) =>
+      fresh.map((n) => ({
+        ...n,
+        body: `${n.body}\n\n![pic](/api/blobs/00000000-0000-0000-0000-000000000001)`,
+        images: undefined,
+      })),
+    )
+    const res1 = await e.importMany(parsed, undefined, attach)
+    expect(res1).toMatchObject({ created: 1, duplicates: 0 })
+    expect(attach).toHaveBeenCalledTimes(1)
+    expect(attach).toHaveBeenCalledWith(parsed)
+    expect([...e.getSnapshot().notes.values()][0].body).toContain('![pic](/api/blobs/')
+
+    attach.mockClear()
+    const res2 = await e.importMany(parsed, undefined, attach)
+    expect(res2).toMatchObject({ created: 0, queued: 0, duplicates: 1 })
+    expect(attach).not.toHaveBeenCalled()
+  })
 })
 
 describe('sign-out wipe', () => {
@@ -419,5 +512,214 @@ describe('sign-out wipe', () => {
     expect(await reopened.getMeta()).toBeNull()
     expect(await reopened.allNotes()).toEqual([])
     expect(await reopened.allOutbox()).toEqual([])
+  })
+})
+
+describe('fields from a newer app version', () => {
+  const extra = { future: { kind: 'checklist', items: [1, 2] } }
+  const readServer = async (id: string) => {
+    const row = server.rows.get(id)!
+    return decryptNote(dek, id, row.ciphertext, row.iv)
+  }
+  const seed = async (title: string) => {
+    const note = emptyNote()
+    const { ciphertext, iv } = await encryptNote(dek, note.id, { title, body: 'milk', color: 'default', labels: [], extra })
+    await server.putNote(note.id, { ciphertext, iv, pinned: false, archived: false, trashedAt: null, position: 1, baseVersion: 0 })
+    return note.id
+  }
+
+  it('keeps them through an edit, a reload from the device cache and a copy', async () => {
+    const id = await seed('Old')
+    const a = newEngine()
+    await a.start()
+    await settle(a)
+    a.update(id, { title: 'New' }, { immediate: true })
+    await settle(a)
+    expect(await readServer(id)).toMatchObject({ title: 'New', extra })
+    await until(async () => (await store.allOutbox()).length === 0)
+    a.stop()
+
+    // Reload offline: the note comes from the device cache and is edited again.
+    server.mode = 'offline'
+    const b = newEngine()
+    await b.start()
+    expect(b.getSnapshot().notes.get(id)?.extra).toEqual(extra)
+    b.update(id, { title: 'Newer' }, { immediate: true })
+    await settle(b)
+    server.mode = 'up'
+    await b.sync()
+    await settle(b)
+    expect(await readServer(id)).toMatchObject({ title: 'Newer', extra })
+    b.stop()
+  })
+
+  it('keeps a change made elsewhere when both devices edited the note', async () => {
+    const id = await seed('Groceries')
+    const e = newEngine()
+    await e.start()
+    await settle(e)
+    server.mode = 'offline'
+    e.update(id, { title: 'Groceries – Saturday' }, { immediate: true })
+    await settle(e)
+    // The newer app changes only its own field meanwhile.
+    server.mode = 'up'
+    const cur = server.rows.get(id)!
+    const changed = { future: { kind: 'checklist', items: [1, 2, 3] } }
+    const { ciphertext, iv } = await encryptNote(dek, id, { title: 'Groceries', body: 'milk', color: 'default', labels: [], extra: changed })
+    await server.putNote(id, { ciphertext, iv, pinned: false, archived: false, trashedAt: null, position: 1, baseVersion: cur.version })
+
+    await e.sync({ reconcile: true })
+    await settle(e)
+    expect(await readServer(id)).toMatchObject({ title: 'Groceries – Saturday', extra: changed })
+    e.stop()
+  })
+})
+
+describe('failures are shown, never silent', () => {
+  it('reports a server that keeps failing, keeps the queue, backs off and recovers', async () => {
+    const e = newEngine()
+    await e.start()
+    server.mode = 'down'
+    const note = { ...emptyNote(), title: 'Kept' }
+    e.upsert(note, { immediate: true })
+    await settle(e) // several pushes, all answered 503
+    expect(e.getSnapshot().status).toMatchObject({ online: true, serverError: true, pending: 1, syncing: false })
+    expect(server.rows.size).toBe(0)
+    await until(async () => (await store.allOutbox()).length === 1)
+
+    // The timer waits after server errors...
+    const put = vi.spyOn(server, 'putNote')
+    e.retry()
+    expect(put).not.toHaveBeenCalled()
+    // ...and tries again once the wait is over.
+    const later = Date.now() + 10 * 60_000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+    e.retry()
+    clock.mockRestore()
+    expect(put).toHaveBeenCalledTimes(1)
+    await e.flush()
+    expect(e.getSnapshot().status).toMatchObject({ serverError: true, pending: 1 })
+
+    // Retry (the button) sends at once; success clears the state and nothing queued was lost.
+    server.mode = 'up'
+    await e.sync({ reconcile: true })
+    expect(e.getSnapshot().status).toMatchObject({ serverError: false, pending: 0 })
+    expect(await titleOf(server.rows.get(note.id)!)).toBe('Kept')
+    e.stop()
+  })
+
+  it('reports a failing pull and clears it when the server answers again', async () => {
+    const e = newEngine()
+    await e.start()
+    server.mode = 'down'
+    await e.sync()
+    expect(e.getSnapshot().status.serverError).toBe(false) // one failure is not "repeated"
+    await e.sync()
+    expect(e.getSnapshot().status).toMatchObject({ online: true, serverError: true })
+    server.mode = 'up'
+    await e.sync()
+    expect(e.getSnapshot().status.serverError).toBe(false)
+    e.stop()
+  })
+
+  it('reports a sync error that is not a network failure', async () => {
+    const e = newEngine()
+    await e.start()
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(server, 'putNote').mockRejectedValueOnce(new Error('unexpected'))
+    const note = { ...emptyNote(), title: 'Still here' }
+    e.upsert(note, { immediate: true })
+    await until(async () => e.getSnapshot().status.serverError)
+    log.mockRestore()
+    await e.sync()
+    expect(e.getSnapshot().status).toMatchObject({ serverError: false, pending: 0 })
+    expect(server.rows.has(note.id)).toBe(true)
+    e.stop()
+  })
+
+  it('warns once when the device cannot store edits, and still syncs them', async () => {
+    const broken: LocalStore = { ...store, putNotes: async () => false, putOutbox: async () => false }
+    const e = new NoteSync(dek, server, broken, hooks)
+    await e.start()
+    server.mode = 'offline'
+    const note = { ...emptyNote(), title: 'Only in memory' }
+    e.upsert(note, { immediate: true })
+    await until(async () => events.includes('storageFailed'))
+    await settle(e)
+    expect(e.getSnapshot().status).toMatchObject({ storageFailed: true, pending: 1 })
+    expect(e.hasUnsavedEdits()).toBe(true) // closing the tab now would lose it
+
+    server.mode = 'up'
+    e.update(note.id, { title: 'Reached the server' }, { immediate: true })
+    await settle(e)
+    await e.sync()
+    expect(await titleOf(server.rows.get(note.id)!)).toBe('Reached the server')
+    expect(e.hasUnsavedEdits()).toBe(false)
+    expect(events.filter((x) => x === 'storageFailed')).toHaveLength(1)
+    e.stop()
+  })
+
+  it('warns when the device store cannot be opened', async () => {
+    vi.stubGlobal('indexedDB', undefined)
+    try {
+      const none = createLocalStore(`test-none-${++dbCount}`)
+      expect(await none.available()).toBe(false)
+      expect(await none.putOutbox({ id: 'x', kind: 'delete', seq: 1 })).toBe(false)
+      const e = new NoteSync(dek, server, none, hooks)
+      await e.start()
+      expect(events).toContain('storageFailed')
+      const note = { ...emptyNote(), title: 'Online only' }
+      e.upsert(note, { immediate: true })
+      await settle(e)
+      expect(server.rows.has(note.id)).toBe(true)
+      e.stop()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('a store closed on purpose is not a failure', async () => {
+    await store.destroy()
+    expect(await store.available()).toBe(true)
+    expect(await store.putOutbox({ id: 'x', kind: 'delete', seq: 1 })).toBe(true)
+  })
+
+  it('counts notes it cannot decrypt and never deletes them', async () => {
+    const readable = emptyNote().id
+    const ok = await encryptNote(dek, readable, { title: 'Readable', body: '', color: 'default', labels: [] })
+    await server.putNote(readable, { ...ok, pinned: false, archived: false, trashedAt: null, position: 1, baseVersion: 0 })
+    const otherKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+    const lost = emptyNote().id
+    const { ciphertext, iv } = await encryptNote(otherKey, lost, { title: 'Other key', body: '', color: 'default', labels: [] })
+    const now = ++server.clock
+    server.rows.set(lost, { id: lost, ciphertext, iv, pinned: false, archived: false, trashedAt: null, position: 1, version: 1, createdAt: now, updatedAt: now })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const del = vi.spyOn(server, 'deleteNote')
+
+    const a = newEngine()
+    await a.start()
+    expect(a.getSnapshot().status.unreadable).toBe(1)
+    expect([...a.getSnapshot().notes.keys()]).toEqual([readable])
+    await until(async () => (await store.allNotes()).some((r) => r.id === lost))
+    a.stop()
+
+    // After a reload, offline: still counted from the device copy; a later sync keeps it everywhere.
+    server.mode = 'offline'
+    const b = newEngine()
+    await b.start()
+    expect(b.getSnapshot().status.unreadable).toBe(1)
+    server.mode = 'up'
+    await b.sync({ reconcile: true })
+    expect(b.getSnapshot().status.unreadable).toBe(1)
+    expect(server.rows.has(lost)).toBe(true)
+    expect((await store.allNotes()).some((r) => r.id === lost)).toBe(true)
+    expect(del).not.toHaveBeenCalled()
+
+    // Deleted for good on another device: only then it stops being counted here.
+    server.rows.delete(lost)
+    await b.sync({ reconcile: true })
+    expect(b.getSnapshot().status.unreadable).toBe(0)
+    b.stop()
+    warn.mockRestore()
   })
 })

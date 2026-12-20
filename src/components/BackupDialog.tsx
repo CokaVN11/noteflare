@@ -16,11 +16,11 @@ import {
   parseBackup,
   type BackupFile,
 } from '@/lib/exportNotes'
-import type { ParsedNote } from '@/lib/importMarkdown'
+import type { ParsedNote } from '@/lib/importFiles'
 import { localRow, toPayload } from '@/lib/noteModel'
 import type { ImportResult, Note } from '@/lib/notes'
 import { localStore } from '@/lib/sync/localStore'
-import { makeZip, type ZipEntry } from '@/lib/zip'
+import type { ZipEntry } from '@/lib/zip'
 import { attachmentExportName, attachmentIds, loadAttachment } from '@/lib/attachments'
 import { api } from '@/lib/api'
 import { useI18n } from '@/i18n'
@@ -94,6 +94,7 @@ export function BackupDialog({ open, onOpenChange, dek, notes, onImport }: Props
           missing++
         }
       }
+      const { makeZip } = await import('@/lib/zip')
       downloadFile(`noteflare-${exportStamp()}.zip`, makeZip([...markdownEntries(live, 'NoteFlare', names), ...images]), 'application/zip')
       toast.success(t('bk.exported', { n: live.length }), { description: missing ? t('bk.imagesMissing', { n: missing }) : undefined })
     })

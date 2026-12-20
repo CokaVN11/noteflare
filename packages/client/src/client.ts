@@ -19,6 +19,7 @@ import {
 } from './crypto.js'
 import { mergeNotes, type MergeSide } from './merge.js'
 import { ATTACHMENT_TYPES, MAX_ATTACHMENT_BYTES, type EncryptedNote, type MeResponse, type PutNoteBody, type VaultRecord } from './protocol.js'
+import { noteMatches, searchTerms } from './search.js'
 
 export interface ClientOptions {
   /** Your NoteFlare URL, e.g. "https://notes.example.com". */
@@ -50,6 +51,7 @@ export interface NoteInput {
   body?: string
   color?: NoteColor
   labels?: string[]
+  reminder?: number | null
   pinned?: boolean
   archived?: boolean
   position?: number
@@ -62,6 +64,8 @@ export interface ListOptions {
   trashed?: boolean
   /** Only notes with this label. */
   label?: string
+  /** Only notes whose title, body or labels contain every word, in any order; case and accents are ignored. */
+  query?: string
 }
 
 export class NoteFlareError extends Error {
@@ -136,12 +140,14 @@ export class NoteFlareClient {
 
   /** All notes, newest position first. Archived and trashed notes are left out unless asked for. */
   async list(opts: ListOptions = {}): Promise<Note[]> {
+    const terms = searchTerms(opts.query ?? '')
     const rows = await this.request<EncryptedNote[]>('GET', '/notes?since=0')
     const notes = await Promise.all(rows.map((r) => this.decrypt(r)))
     return notes
       .filter((n) => (opts.trashed ? true : !n.trashedAt))
       .filter((n) => (opts.archived || n.trashedAt ? true : !n.archived))
       .filter((n) => (opts.label ? n.labels.includes(opts.label) : true))
+      .filter((n) => noteMatches(n, terms))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.position - a.position)
   }
 
@@ -181,6 +187,7 @@ export class NoteFlareClient {
       version: 0,
       createdAt: now,
       updatedAt: now,
+      ...(input.reminder !== undefined && input.reminder !== null ? { reminder: input.reminder } : {}),
     }
     validate(note)
     return this.push(note, 0)
@@ -196,7 +203,12 @@ export class NoteFlareClient {
     for (let attempt = 1; ; attempt++) {
       const current = await this.get(id)
       const patch = typeof change === 'function' ? change(current) : change
-      const next: Note = { ...current, ...definedOnly(patch) }
+      const patchClean: Partial<Note> = {
+        ...patch,
+        reminder: patch.reminder === null ? undefined : patch.reminder,
+      }
+      const next: Note = { ...current, ...definedOnly(patchClean) }
+      if (patch.reminder === null) delete next.reminder
       // An imported note shows its original edit date until its content changes here.
       if (contentChanged(current, next)) delete next.importedUpdatedAt
       validate(next)
@@ -398,13 +410,16 @@ export class NoteFlareClient {
   }
 }
 
-function definedOnly(patch: NoteInput): NoteInput {
-  return Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)) as NoteInput
+function definedOnly<T extends object>(patch: T): Partial<T> {
+  return Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)) as Partial<T>
 }
 
 function validate(n: Note) {
   if (!NOTE_COLORS.includes(n.color)) throw new TypeError(`Unknown color "${n.color}". Use one of: ${NOTE_COLORS.join(', ')}`)
   if (!Array.isArray(n.labels) || n.labels.some((l) => typeof l !== 'string')) throw new TypeError('labels must be strings')
+  if (n.reminder !== undefined && (!Number.isFinite(n.reminder) || !Number.isInteger(n.reminder) || n.reminder <= 0)) {
+    throw new TypeError('reminder must be a timestamp in ms')
+  }
 }
 
 function side(n: Note): MergeSide {
@@ -417,11 +432,19 @@ function side(n: Note): MergeSide {
     archived: n.archived,
     trashedAt: n.trashedAt,
     position: n.position,
+    reminder: n.reminder,
     importedCreatedAt: n.importedCreatedAt,
     importedUpdatedAt: n.importedUpdatedAt,
+    extra: n.extra,
   }
 }
 
 function contentChanged(a: NotePayload, b: NotePayload) {
-  return a.title !== b.title || a.body !== b.body || a.color !== b.color || a.labels.join('\u0000') !== b.labels.join('\u0000')
+  return (
+    a.title !== b.title ||
+    a.body !== b.body ||
+    a.color !== b.color ||
+    a.labels.join('\u0000') !== b.labels.join('\u0000') ||
+    a.reminder !== b.reminder
+  )
 }

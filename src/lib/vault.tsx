@@ -1,24 +1,29 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { disablePush } from './push'
 import type { PasskeyRecord, VaultRecord } from '../../shared/types'
 import { api, ApiError } from './api'
 import { localStore } from './sync/localStore'
+import { blobCache } from './blobCache'
 import { keepOfflineCopy } from './pwa'
 import { transition } from './motion'
 import { watchIdle } from './idleLock'
+import { AUTO_LOCK_EVENT, autoLockMs, readAutoLock } from './autoLock'
 import { createVault, newPasskeySalt, rewrapVault, unlockWithPasskey as unwrapWithPasskey, unlockWithPassphrase, unlockWithRecovery, wrapDekForPasskey, WrongSecretError } from './crypto'
 import { createPasskey, getPasskeySecret, passkeysSupported } from './passkeys'
+import { forgetKey, loadRememberedKey, rememberKey } from './rememberDevice'
 
-const IDLE_LOCK_MS = 15 * 60 * 1000
 const SIGN_OUT_CHANNEL = 'noteflare:sign-out'
 
 /**
  * Remove everything NoteFlare keeps on this device: the encrypted notes, the
- * unsynced changes and the wrapped keys (IndexedDB), settings (localStorage),
+ * unsynced changes, the wrapped keys and the encrypted images (IndexedDB), settings (localStorage),
  * the saved app (Cache Storage and the service worker). Other open tabs are told
  * to sign out. Each step is best-effort so sign-out always finishes.
  */
 async function wipeDevice() {
-  const steps: Promise<unknown>[] = [localStore.destroy()]
+  // Reminder notifications: delete this device's rows on the server while the session still works.
+  await Promise.race([disablePush().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 4000))])
+  const steps: Promise<unknown>[] = [localStore.destroy(), blobCache.destroy()]
   try {
     const channel = new BroadcastChannel(SIGN_OUT_CHANNEL)
     channel.postMessage('sign-out')
@@ -52,17 +57,21 @@ interface VaultState {
   setup(passphrase: string): Promise<string>
   /** Call once the user confirms they saved the recovery code. */
   finishSetup(): void
-  unlock(passphrase: string): Promise<void>
+  /** `remember`: keep the data key on this device so it opens without the passphrase. */
+  unlock(passphrase: string, remember?: boolean): Promise<void>
   /** This browser can unlock with a passkey (WebAuthn PRF). */
   passkeySupport: boolean
   /** Passkeys that can unlock this vault. */
   passkeys: PasskeyRecord[]
-  unlockWithPasskey(): Promise<void>
+  unlockWithPasskey(remember?: boolean): Promise<void>
   /** Create a passkey on this device; the passphrase proves it's the owner and unwraps the key to copy. */
   addPasskey(passphrase: string, name: string): Promise<void>
   removePasskey(id: string): Promise<void>
-  recover(code: string, newPassphrase: string): Promise<void>
+  recover(code: string, newPassphrase: string, remember?: boolean): Promise<void>
   changePassphrase(current: string, next: string): Promise<void>
+  /** This device keeps the data key and opens without the passphrase. */
+  remembered: boolean
+  /** Lock; also forgets the key this device remembered. */
   lock(): void
   /** Sign out of Cloudflare Access and remove everything NoteFlare stored on this device. */
   signOut(): Promise<void>
@@ -79,6 +88,9 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   const [passkeySupport, setPasskeySupport] = useState(false)
   const [passkeys, setPasskeys] = useState<PasskeyRecord[]>([])
   const record = useRef<VaultRecord | null>(null)
+  const [remembered, setRemembered] = useState(false)
+  const emailRef = useRef<string | null>(null)
+  emailRef.current = email
 
   /** Keep the vault record (and its passkeys) in memory and on this device for offline unlock. */
   const keepRecord = useCallback(async (next: VaultRecord) => {
@@ -88,7 +100,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
-    void passkeysSupported().then(setPasskeySupport)
+    if (import.meta.env.VITE_DEMO !== '1') void passkeysSupported().then(setPasskeySupport) // passkeys need the server
   }, [])
   const pendingDek = useRef<CryptoKey | null>(null)
 
@@ -98,12 +110,24 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       try {
         const me = await api.me()
         // Another account signed in on this browser: its cache must not mix with ours.
-        if (cached?.email && cached.email !== me.email) await localStore.clear()
+        if (cached?.email && cached.email !== me.email) await Promise.all([localStore.clear(), blobCache.clear()])
         await localStore.setMeta({ email: me.email, hasVault: me.hasVault })
         setEmail(me.email)
         setAttachments(!!me.attachments)
         if (!me.hasVault) return setStatus('setup')
         await keepRecord(await api.getVault())
+        // The demo opens unlocked; its passphrase is shown in the banner for Lock / unlock.
+        if (import.meta.env.VITE_DEMO === '1' && record.current) {
+          const { DEMO_PASSPHRASE } = await import('./demo')
+          setDek(await unlockWithPassphrase(record.current, DEMO_PASSPHRASE))
+          return setStatus('unlocked')
+        }
+        const saved = record.current && (await loadRememberedKey(localStore, me.email, record.current))
+        if (saved) {
+          setDek(saved)
+          setRemembered(true)
+          return setStatus('unlocked')
+        }
         setStatus('locked')
       } catch (e) {
         if (e instanceof ApiError) {
@@ -119,6 +143,12 @@ export function VaultProvider({ children }: { children: ReactNode }) {
           setPasskeys(vault.passkeys ?? [])
           setEmail(cached.email)
           setOffline(true)
+          const saved = await loadRememberedKey(localStore, cached.email, vault)
+          if (saved) {
+            setDek(saved)
+            setRemembered(true)
+            return setStatus('unlocked')
+          }
           setStatus('locked')
         } else {
           setStatus('offline-empty')
@@ -130,14 +160,43 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   const lock = useCallback(() => {
     setDek(null)
     pendingDek.current = null
+    setRemembered(false)
+    if (emailRef.current) void forgetKey(localStore, emailRef.current)
     setStatus((s) => (s === 'unlocked' ? 'locked' : s))
+  }, [])
+
+  // The auto-lock time is a per-device setting, changed in the account menu (or in another tab).
+  const [autoLock, setAutoLock] = useState(readAutoLock)
+  useEffect(() => {
+    const sync = () => setAutoLock(readAutoLock())
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'autoLock' || e.key === null) sync()
+    }
+    window.addEventListener(AUTO_LOCK_EVENT, sync)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener(AUTO_LOCK_EVENT, sync)
+      window.removeEventListener('storage', onStorage)
+    }
   }, [])
 
   // Auto-lock when idle.
   useEffect(() => {
-    if (status !== 'unlocked') return
-    return watchIdle(IDLE_LOCK_MS, lock)
-  }, [status, lock])
+    const ms = autoLockMs(autoLock)
+    // A remembered device opens without the passphrase anyway: locking it on idle protects nothing.
+    if (status !== 'unlocked' || ms === null || remembered) return
+    return watchIdle(ms, lock)
+  }, [status, lock, autoLock, remembered])
+
+  /** After a successful unlock: keep the key on this device if asked. Best-effort. */
+  const maybeRemember = useCallback(async (key: CryptoKey, remember: boolean | undefined) => {
+    if (!remember || !emailRef.current || !record.current) return
+    try {
+      setRemembered(await rememberKey(localStore, emailRef.current, key, record.current))
+    } catch {
+      setRemembered(false)
+    }
+  }, [])
 
   const setup = useCallback(async (passphrase: string) => {
     const created = await createVault(passphrase)
@@ -160,28 +219,30 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
-  const unlock = useCallback(async (passphrase: string) => {
+  const unlock = useCallback(async (passphrase: string, remember?: boolean) => {
     if (!record.current) record.current = await api.getVault()
     const key = await unlockWithPassphrase(record.current, passphrase)
+    await maybeRemember(key, remember)
     keepOfflineCopy()
     transition(() => {
       setDek(key)
       setStatus('unlocked')
     })
-  }, [])
+  }, [maybeRemember])
 
-  const unlockWithPasskey = useCallback(async () => {
+  const unlockWithPasskey = useCallback(async (remember?: boolean) => {
     const list = record.current?.passkeys ?? []
     const { id, prf } = await getPasskeySecret(list)
     const pk = list.find((p) => p.id === id)
     if (!pk) throw new WrongSecretError()
     const key = await unwrapWithPasskey(pk.wrappedDek, prf, id)
+    await maybeRemember(key, remember)
     keepOfflineCopy()
     transition(() => {
       setDek(key)
       setStatus('unlocked')
     })
-  }, [])
+  }, [maybeRemember])
 
   const addPasskey = useCallback(
     async (passphrase: string, name: string) => {
@@ -223,16 +284,17 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   )
 
   const recover = useCallback(
-    async (code: string, newPassphrase: string) => {
+    async (code: string, newPassphrase: string, remember?: boolean) => {
       if (!record.current) record.current = await api.getVault()
       await unlockWithRecovery(record.current, code) // check the code first
       const key = await saveRewrap({ recoveryCode: code }, newPassphrase)
+      await maybeRemember(key, remember)
       transition(() => {
         setDek(key)
         setStatus('unlocked')
       })
     },
-    [saveRewrap],
+    [saveRewrap, maybeRemember],
   )
 
   const changePassphrase = useCallback(
@@ -265,7 +327,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
 
   return (
     <VaultContext.Provider
-      value={{ status, email, offline, attachments, dek, setup, finishSetup, unlock, passkeySupport, passkeys, unlockWithPasskey, addPasskey, removePasskey, recover, changePassphrase, lock, signOut }}
+      value={{ status, email, offline, attachments, dek, setup, finishSetup, unlock, passkeySupport, passkeys, unlockWithPasskey, addPasskey, removePasskey, recover, changePassphrase, remembered, lock, signOut }}
     >
       {children}
     </VaultContext.Provider>

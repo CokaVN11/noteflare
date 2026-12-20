@@ -41,14 +41,17 @@ flowchart LR
 | `src/lib/vault.tsx` | Vault state: set up, unlock, lock, recovery, change passphrase |
 | `src/lib/sync/` | Offline-first sync: `engine.ts` (NoteSync), `localStore.ts` (IndexedDB), `merge.ts`, `live.ts` (WebSocket to `/api/live`) |
 | `src/lib/notes.ts` | React hook that connects the UI to NoteSync |
-| `src/lib/importMarkdown.ts`, `importKeep.ts`, `importEvernote.ts`, `importSimplenote.ts`, `importStandardNotes.ts` | Turn dropped folders and files (Markdown, Google Keep, Evernote, Simplenote, Standard Notes exports) into notes |
+| `src/lib/importMarkdown.ts`, `importKeep.ts`, `importEvernote.ts`, `importSimplenote.ts`, `importStandardNotes.ts` | Turn dropped folders and files (Markdown, Google Keep, Evernote, Simplenote, Standard Notes exports) into notes; loaded when an import starts. `importFiles.ts` holds what the app needs before that (types, file picking, duplicates) |
 | `src/lib/exportNotes.ts`, `zip.ts` | Markdown export, encrypted backup and restore |
-| `src/lib/attachments.tsx` | Encrypted attachments (images and files): upload, decrypt, render, download |
-| `src/lib/highlight.ts` | Languages bundled for code highlighting |
+| `src/lib/attachments.tsx` | Encrypted attachments (images and files): upload with progress, decrypt, render, download. Image links may end with `#w=<width>&h=<height>&t=<thumbnail id>`: the size reserves the box before the image loads, `t` names the image's thumbnail. A failed load says why (offline, deleted, storage off, can't decrypt, network) |
+| `src/lib/blobCache.ts` | Attachment ciphertext kept on the device (IndexedDB): thumbnails always, full images up to 200 MB, least recently used out first |
+| `src/components/ImagePlaceholder.tsx` | The box shown for an image that is loading, uploading or failed |
+| `src/lib/highlight.ts` | Languages for code highlighting, each loaded when a note on screen uses it |
+| `src/lib/progressive.ts` | Mounts the board's cards in steps after unlocking |
 | `src/lib/reorder.ts` | Positions for drag-and-drop ordering |
 | `src/sw/sw.js` | Service worker; the Vite plugin in `vite.config.ts` fills in its precache list |
 | `src/components/` | UI, built on shadcn/ui and Tailwind |
-| `src/i18n/` | English (source of truth), Vietnamese, Spanish, French, German and Portuguese (Brazil) messages |
+| `src/i18n/` | English (source of truth) and the other languages' messages; `index.tsx` registers them and sets `<html lang dir>` (right to left for Arabic) |
 | `tests/` | Vitest suites for crypto, auth, sync, merge, import and tokens |
 
 ## Data model
@@ -58,10 +61,14 @@ D1 holds the data in these tables (plus `settings` for the app's own setup).
 - **`vaults`**, one row per user: Argon2id salt and parameters, the data key wrapped by the passphrase key, and the data key wrapped by the recovery key.
 - **`notes`**, keyed by user and note id: `ciphertext` and `iv`, plus the plaintext fields the server needs to sort and filter (`pinned`, `archived`, `trashed_at`, `position`), a `version` counter and timestamps.
 - **`passkeys`**: per user, the credential id, a name, the PRF salt and one more wrapped copy of the data key.
-- **`shares`**: read-only links to one note. Per link: a random id, the note id, the snapshot's `ciphertext` and `iv`, an expiry and a timestamp. The snapshot is `{ title, body }` encrypted with AES-256-GCM under a fresh key per link (additional data `share:<id>`); the key exists only in the link's `#fragment`.
+- **`shares`**: read-only links to one note. Per link: a random id, the note id, the snapshot's `ciphertext` and `iv`, an expiry and a timestamp. The snapshot is `{ title, body }` encrypted with AES-GCM under a fresh random 128-bit key per link (additional data `share:<id>`); the key exists only in the link's `#fragment`. A link is `/s/<11-character id>#<22-character key>`; links made before v0.9 (22-character id, 256-bit key in 43 characters) keep working.
 - **`api_tokens`**: token name, scope, prefix, SHA-256 hash, expiry and last use. The token itself is never stored.
 
-Inside a note's ciphertext is JSON: `{ title, body, color, labels }`, plus `importedCreatedAt` / `importedUpdatedAt` for imported notes (their original dates; the row's `updated_at` stays the server's clock, because it is the sync cursor). See [SECURITY.md](../SECURITY.md) for exactly what is and isn't visible to the server.
+Inside a note's ciphertext is JSON: `{ title, body, color, labels, reminder? }`, plus `importedCreatedAt` / `importedUpdatedAt` for imported notes (their original dates; the row's `updated_at` stays the server's clock, because it is the sync cursor). Any other top-level key is kept as it is when a note is edited, copied, merged or backed up (`extra` on `NotePayload`, never shown), so a field added by a newer version survives edits from this one. See [SECURITY.md](../SECURITY.md) for exactly what is and isn't visible to the server.
+
+Reminders: set from the bell on any card or editor (presets: later today, tomorrow, next week, or pick a date). The Reminders view in the navigation bar lists upcoming and due notes, overdue on top. When a reminder becomes due while NoteFlare is open or running, the app shows an in-app toast and a desktop notification (asking permission only on the first reminder set). Older clients that do not support reminders simply ignore the field.
+
+Notifications while the app is closed are opt-in per device (**Reminder notifications** in the account menu, off by default), because they need the one thing about a reminder the server otherwise never sees: its time. With the switch on, the device subscribes to its browser's push service and sends the Worker its subscription and its list of upcoming reminders, as `{ noteId, dueAt }` only (`src/lib/push.ts` → `PUT /api/push/subscription`; the list replaces the device's rows, so a cleared reminder disappears with the next sync). Rows live in `push_subscriptions` and `reminders`, one set per device. A cron trigger every 5 minutes (`worker/push.ts`) sends a Web Push for each due row and deletes it; a subscription the push service reports gone is deleted with its rows. The push holds only the note id, encrypted for the device (RFC 8291) and signed with the deployment's VAPID key (made on first use, kept in the `settings` table). The service worker shows fixed words, saved by the app in its language, since it has no key to read the note; a click opens the app, and the note opens once it is unlocked. Trashing or deleting a note removes its rows for every device; switching off or signing out removes the device's subscription and rows. On iOS, web push needs the app added to the Home Screen. A device with the switch off sends nothing, so a reminder it sets or clears reaches the server only when a device with the switch on next syncs.
 
 ## Keys
 
@@ -85,7 +92,7 @@ POST requests must be `application/json`, which blocks simple cross-site form po
 
 Shared links are the only public routes: `GET /s/<id>` serves a self-contained page (inline script and style under a nonce CSP, no app code) that fetches `GET /api/share/<id>` and decrypts it with the key from the fragment. The web app manages links through `/api/shares` (session only). A link stops working when revoked, expired, or when its note is trashed or deleted.
 
-In production Cloudflare Access sits in front of the whole Worker. For `/api/v1` you either add a Bypass policy (the token is then the only gate) or use Access service tokens; the README covers both.
+In production Cloudflare Access sits in front of the whole Worker. For `/api/v1` you either add a Bypass policy (the token is then the only gate) or use Access service tokens; the [API guide](API.md) covers both.
 
 ## Sync
 
@@ -104,7 +111,22 @@ The web app is offline-first. The UI reads and writes IndexedDB; NoteSync moves 
 
 **Retrying.** Failed pushes retry every 5 seconds and when the tab becomes visible again. Nothing is lost while offline: the outbox lives in IndexedDB.
 
+**When something fails.** No failure that can cost edits is silent:
+
+- The server answers 5xx / 429 twice in a row (or syncing breaks for a reason that isn't the network): the status shows "Can't reach the server" with the unsynced count and Retry. Automatic retries back off (4 s doubling to 60 s); the queue is kept and the state clears on the first success.
+- IndexedDB can't be opened or a write fails (storage full): one warning per page load. Edits stay in memory and still sync while the tab is open; closing the tab with unsynced edits asks first.
+- A note that can't be decrypted on this device is counted above the board. Its ciphertext stays in the cache and on the server; it leaves the device only when the server no longer has it.
+- A render crash shows a fallback with Reload (`ErrorBoundary.tsx`). Errors go to the browser console only.
+
 The SDK's `save()` uses the same merge, so a script and the web app can edit one note safely.
+
+## Images: thumbnails and the device cache
+
+Uploading an image larger than 400 px also makes a small version in the browser (longest side 400 px, WebP, or JPEG where the browser can't write WebP; not for animated GIFs). It is encrypted like any attachment, under an id of its own, and uploaded as a second blob. The image's link names it in its fragment: `![photo](/api/blobs/<id>#w=800&h=600&t=<thumbnail id>)`. The fragment never reaches the server, so the server holds one more opaque blob and nothing that ties it to an image or a note. `gridSource()` and `loadGridImage()` give a grid the thumbnail, or the full image when a link has none (images uploaded before thumbnails existed, or by the SDK) or the thumbnail is gone. A thumbnail that can't be made or stored never fails the upload: the link is written without `t`.
+
+A thumbnail lives and dies with its image. Deleting a note forever, or emptying the trash, deletes every blob no remaining note refers to, thumbnails included (`unusedAttachments()`). Exports and backups carry the full image only.
+
+Every blob the app downloads or uploads is also kept on the device, as the same ciphertext the server holds, in the `noteflare-blobs` IndexedDB database (`src/lib/blobCache.ts`); nothing decrypted is written. A blob is cached only after it decrypted. An image seen once therefore shows offline and is not downloaded again, and "Offline, not on this device" means exactly that. Thumbnails are always kept; full images share a 200 MB cap and the least recently used go first. Deleting an attachment removes it from the cache, and signing out deletes the cache. Locking leaves it: it is ciphertext. The service worker has no part in this and never touches `/api`.
 
 ## Offline app shell
 
@@ -115,6 +137,8 @@ A new deploy changes the precache hash. The new worker installs in the backgroun
 The manifest declares a `share_target` (GET, so shares pass through Cloudflare Access like any page), `file_handlers` for `.md` files and `launch_handler: focus-existing`. `src/lib/launch.ts` turns URL parameters and `launchQueue` launches into actions that wait until the notebook is unlocked.
 
 ## Scheduled work
+
+A second cron trigger runs every 5 minutes for reminder notifications (see Reminders above): one indexed query, and nothing else when no reminder is due. Each run sends at most 10 pushes, which keeps it inside the free plan's 10 ms of CPU and 50 subrequests per invocation; the rest go out with the next run. The two triggers use 2 of the 5 a free account has.
 
 A daily cron trigger deletes notes that have been in the trash for more than 30 days. With the `ATTACHMENTS` R2 binding, it then writes each user's encrypted backup (`worker/backups.ts`, the same file the app exports) to `backups/<email>/<date>.json` and keeps the newest 14. It also deletes expired shared links and links whose note no longer exists.
 
@@ -129,6 +153,6 @@ A daily cron trigger deletes notes that have been in the trash for more than 30 
 ## Design choices
 
 - **Cloudflare-only on purpose.** Workers, D1 and Access give a free, zero-maintenance deployment with login built in. The cost is portability; the API, SDK and Markdown export are there so data never gets stuck.
-- **No server-side search.** The server can't read notes, so search runs in the browser over decrypted notes.
+- **No server-side search.** The server can't read notes, so search runs in the browser over decrypted notes. Matching ignores case and accents and takes the words in any order (`packages/client/src/search.ts`, shared by the app, the SDK and the CLI); matches are marked on the cards with the CSS Custom Highlight API, which leaves the rendered note untouched.
 - **One codebase for crypto.** The web app, SDK and CLI share `packages/client`, so there is one implementation to review.
-- **No telemetry.** Nothing about you or your notes ever leaves your deployment. The only outbound request is the Worker's release check, which you can turn off.
+- **No telemetry.** Nothing about you or your notes ever leaves your deployment. The Worker's only outbound requests are its release check, which you can turn off, and, if you turn on reminder notifications for a closed app, a content-free push to your browser's push service when a reminder is due.

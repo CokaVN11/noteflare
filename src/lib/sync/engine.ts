@@ -22,7 +22,7 @@ import {
 } from '../../../shared/types'
 import { ApiError } from '../api'
 import { decryptNote, encryptNote } from '../crypto'
-import { dedupeKey, type ParsedNote } from '../importMarkdown'
+import { freshNotes, type ParsedNote } from '../importFiles'
 import { contentChanged, emptyNote, localRow, sameContent, toPayload, type Note, type NotePatch } from '../noteModel'
 import type { LocalStore, OutboxEntry } from './localStore'
 import { mergeNotes, type MergeSide } from './merge'
@@ -46,6 +46,12 @@ export interface SyncStatus {
   pending: number
   /** When the server last confirmed a pull or a push in this session (device clock); null before the first. */
   lastSyncedAt: number | null
+  /** The server keeps answering with errors, or syncing fails for another reason; retried with backoff. */
+  serverError: boolean
+  /** The on-device cache can't be opened or written: edits live only in this tab until they are synced. */
+  storageFailed: boolean
+  /** Notes stored here or on the server that this device can't decrypt. They are kept, never deleted. */
+  unreadable: number
 }
 
 export interface Snapshot {
@@ -63,6 +69,8 @@ export interface SyncHooks {
   onRejected(): void
   /** Nothing cached and the first load failed. */
   onLoadFailed(): void
+  /** The on-device cache can't keep edits (full, blocked or unavailable). Called once per engine. */
+  onStorageFailed(): void
   conflictTitle(title: string): string
 }
 
@@ -78,12 +86,26 @@ const DEBOUNCE_MS = 700
 /** Re-read a little before the last sync point so same-millisecond writes are never missed. */
 const SINCE_OVERLAP_MS = 2000
 const MAX_FLUSH_ROUNDS = 8
+/** Failed attempts in a row before the status says the server can't be reached. */
+const FAILURES_BEFORE_ERROR = 2
+/** Wait between automatic retries after a server error: doubles per failure, up to the maximum. */
+const RETRY_BASE_MS = 4_000
+const RETRY_MAX_MS = 60_000
 
 export class NoteSync {
   private snap: Snapshot = {
     notes: new Map(),
     loading: true,
-    status: { online: true, authExpired: false, syncing: false, pending: 0, lastSyncedAt: null },
+    status: {
+      online: true,
+      authExpired: false,
+      syncing: false,
+      pending: 0,
+      lastSyncedAt: null,
+      serverError: false,
+      storageFailed: false,
+      unreadable: 0,
+    },
   }
   private listeners = new Set<() => void>()
   private outbox = new Map<string, OutboxEntry>()
@@ -100,6 +122,13 @@ export class NoteSync {
   private inflightId: string | null = null
   private started: Promise<void> | null = null
   private stopped = false
+  /** Pushes and pulls that failed in a row with a server error. */
+  private pushFailures = 0
+  private pullFailures = 0
+  /** Automatic retries wait until this time (device clock) after a server error. */
+  private retryAt = 0
+  /** Notes this device can't decrypt, with their version (0 = never reached the server). */
+  private unreadable = new Map<string, number>()
 
   constructor(
     private readonly dek: CryptoKey,
@@ -138,6 +167,39 @@ export class NoteSync {
     if (next !== this.snap.notes) this.emit({ notes: next })
   }
 
+  /** Record how many attempts of one kind failed in a row (0 = it works again) and plan the next retry. */
+  private setFailures(kind: 'push' | 'pull', n: number) {
+    if (kind === 'push') this.pushFailures = n
+    else this.pullFailures = n
+    const worst = Math.max(this.pushFailures, this.pullFailures)
+    this.retryAt = worst ? Date.now() + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (worst - 1)) : 0
+    this.setStatus({ serverError: worst >= FAILURES_BEFORE_ERROR })
+  }
+
+  /** The server answered with an error, or syncing broke for a reason that isn't the network. */
+  private failed(kind: 'push' | 'pull', err: unknown) {
+    const n = (kind === 'push' ? this.pushFailures : this.pullFailures) + 1
+    if (err instanceof ApiError) {
+      this.setStatus({ online: true })
+      this.setFailures(kind, n)
+    } else {
+      // Not the server's answer: a bug worth seeing, and waiting won't fix it, so show it at once.
+      console.error('Sync failed', err)
+      this.setFailures(kind, Math.max(n, FAILURES_BEFORE_ERROR))
+    }
+  }
+
+  /** Wait for writes to the on-device cache; the first one that fails is reported, once. */
+  private async persist(...writes: Promise<boolean>[]) {
+    if ((await Promise.all(writes)).includes(false)) this.storageFailed()
+  }
+
+  private storageFailed() {
+    if (this.snap.status.storageFailed) return
+    this.setStatus({ storageFailed: true })
+    this.hooks.onStorageFailed()
+  }
+
   private refreshPending() {
     this.setStatus({ pending: this.outbox.size + this.dirty.size })
   }
@@ -157,6 +219,7 @@ export class NoteSync {
   }
 
   private async load() {
+    if (!(await this.store.available())) this.storageFailed()
     const [rows, entries, meta] = await Promise.all([this.store.allNotes(), this.store.allOutbox(), this.store.getMeta()])
     this.lastSync = meta?.lastSync ?? 0
     for (const e of entries) this.outbox.set(e.id, e)
@@ -168,12 +231,16 @@ export class NoteSync {
       if (entry?.kind === 'delete') continue
       if (!entry) this.synced.set(row.id, row) // no local edits: the cached row is the server copy
       const n = await this.decryptRow(row)
-      if (!n) continue
+      if (!n) {
+        this.unreadable.set(row.id, row.version) // stays in the cache, counted for the user
+        continue
+      }
       // A queued push carries the version it builds on (it may have been rebased).
       if (entry?.kind === 'put') n.version = entry.body.baseVersion
       notes.set(n.id, n)
     }
     this.emit({ notes, loading: notes.size === 0 })
+    this.setStatus({ unreadable: this.unreadable.size })
     this.refreshPending()
   }
 
@@ -187,23 +254,30 @@ export class NoteSync {
     try {
       await this.pull(opts.reconcile ?? false)
       this.markSynced()
+      this.setFailures('pull', 0)
       this.finishLoading(true)
     } catch (err) {
-      this.handleError(err)
+      if (err instanceof ApiError && err.status === 401) this.setStatus({ authExpired: true })
+      else if (err instanceof TypeError) this.setStatus({ online: false }) // fetch reports network failures as TypeError
+      else this.failed('pull', err)
       this.finishLoading(false)
     }
   }
 
-  /** Called on a timer: retry queued pushes, or check whether we're back online. */
+  /**
+   * Called on a timer: retry queued pushes, or check whether we're back online.
+   * After server errors it waits longer each time; `sync()` and `flush()` (the Retry button) don't wait.
+   */
   retry = () => {
-    if (this.flushing) return
-    if (!this.snap.status.online || this.snap.status.authExpired) void this.sync({ reconcile: true })
+    if (this.flushing || Date.now() < this.retryAt) return
+    if (!this.snap.status.online || this.snap.status.authExpired || this.pullFailures) void this.sync({ reconcile: true })
     else if (this.outbox.size) void this.flush()
   }
 
   markOffline = () => this.setStatus({ online: false })
 
-  hasUnqueuedEdits = () => this.dirty.size > 0
+  /** Edits that closing the tab now would lose: not queued yet, or queued while the device can't store the queue. */
+  hasUnsavedEdits = () => this.dirty.size > 0 || (this.snap.status.storageFailed && this.outbox.size > 0)
 
   private finishLoading(ok: boolean) {
     if (!this.snap.loading) return
@@ -235,15 +309,18 @@ export class NoteSync {
     ])
 
     const newer = rows.filter((r) => !isBusy(r.id) && (this.snap.notes.get(r.id)?.version ?? 0) < r.version)
-    const decoded = (await Promise.all(newer.map(async (r) => ({ r, n: await this.decryptRow(r) })))).filter(
-      (d): d is { r: EncryptedNote; n: Note } => !!d.n,
-    )
+    const tried = await Promise.all(newer.map(async (r) => ({ r, n: await this.decryptRow(r) })))
+    const decoded = tried.filter((d): d is { r: EncryptedNote; n: Note } => !!d.n)
+    // Can't be read here and there is no older readable copy to keep showing: cached as it is and counted.
+    const unreadable = tried.filter((d) => !d.n && !this.snap.notes.has(d.r.id)).map((d) => d.r)
 
     // Deleted forever on another device, or purged from the trash by the server.
     let removed: string[] = []
     if (index) {
       const live = new Set(index.map((x) => x.id))
       removed = [...removable].filter((id) => !live.has(id) && !isBusy(id))
+      // An unreadable note leaves this device only when it is gone from the server too.
+      for (const [id, version] of this.unreadable) if (version > 0 && !live.has(id)) removed.push(id)
     }
 
     if (decoded.length || removed.length) {
@@ -260,7 +337,14 @@ export class NoteSync {
     }
     for (const { r } of decoded) if (!isBusy(r.id)) this.synced.set(r.id, r)
     for (const id of removed) this.synced.delete(id)
-    await Promise.all([this.store.putNotes(decoded.map((d) => d.r)), this.store.deleteNotes(removed)])
+    for (const { r } of decoded) this.unreadable.delete(r.id)
+    for (const id of removed) this.unreadable.delete(id)
+    for (const r of unreadable) this.unreadable.set(r.id, r.version)
+    this.setStatus({ unreadable: this.unreadable.size })
+    await Promise.all([
+      this.persist(this.store.putNotes([...decoded.map((d) => d.r), ...unreadable])),
+      this.store.deleteNotes(removed),
+    ])
 
     if (rows.length) {
       // Advance only from pulled rows. Advancing from our own pushes could skip
@@ -327,7 +411,7 @@ export class NoteSync {
     const entry: OutboxEntry = { id, kind: 'delete', seq: ++this.seq }
     this.outbox.set(id, entry)
     this.refreshPending()
-    await this.store.putOutbox(entry)
+    await this.persist(this.store.putOutbox(entry))
     void this.flush()
   }
 
@@ -391,10 +475,11 @@ export class NoteSync {
     }
     this.outbox.set(id, entry)
     this.refreshPending()
-    await Promise.all([
+    // If the device can't store it, the entry above still lives in memory and is pushed from there.
+    await this.persist(
       this.store.putOutbox(entry),
       this.store.putNotes([localRow({ ...snapshot, version: latest.version }, ciphertext, iv)]),
-    ])
+    )
     void this.flush()
   }
 
@@ -460,12 +545,14 @@ export class NoteSync {
         await this.removeEntry(e.id, e)
       }
       this.markSynced()
+      this.setFailures('push', 0)
       return true
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 409 && e.kind === 'put') {
           await this.resolveConflict(e, (err.body as { current?: EncryptedNote } | null)?.current)
           this.markSynced()
+          this.setFailures('push', 0)
           return true
         }
         if (err.status === 404 && e.kind === 'put') {
@@ -477,16 +564,16 @@ export class NoteSync {
           return false
         }
         if (err.status >= 500 || err.status === 429) {
-          this.setStatus({ online: true })
+          this.failed('push', err) // the change stays queued
           return false
         }
         await this.removeEntry(e.id, e)
         this.hooks.onRejected()
         return true
       }
-      // fetch reports network failures as TypeError; anything else is a bug worth seeing.
-      if (!(err instanceof TypeError)) console.error('Sync failed', err)
-      this.setStatus({ online: false })
+      // fetch reports network failures as TypeError; anything else is a bug the user has to hear about.
+      if (err instanceof TypeError) this.setStatus({ online: false })
+      else this.failed('push', err)
       return false
     } finally {
       this.inflightId = null
@@ -498,13 +585,13 @@ export class NoteSync {
     this.synced.set(sent.id, saved)
     if (cur === sent) {
       this.outbox.delete(sent.id)
-      await Promise.all([this.store.deleteOutbox(sent.id), this.store.putNotes([saved])])
+      await Promise.all([this.store.deleteOutbox(sent.id), this.persist(this.store.putNotes([saved]))])
     } else if (cur?.kind === 'put' && cur.body.baseVersion === sent.body.baseVersion) {
       // A newer edit was queued while this one was in flight, built on the same
       // version. We created the new server version ourselves, so rebase onto it.
       const rebased: OutboxEntry = { ...cur, base: saved, body: { ...cur.body, baseVersion: saved.version } }
       this.outbox.set(sent.id, rebased)
-      await this.store.putOutbox(rebased)
+      await this.persist(this.store.putOutbox(rebased))
     }
     this.setNotes((m) => {
       const n = m.get(sent.id)
@@ -519,7 +606,7 @@ export class NoteSync {
     this.synced.delete(sent.id)
     const reborn: OutboxEntry = { ...cur, base: undefined, body: { ...cur.body, baseVersion: 0 } }
     this.outbox.set(sent.id, reborn)
-    await this.store.putOutbox(reborn)
+    await this.persist(this.store.putOutbox(reborn))
     this.setNotes((m) => {
       const n = m.get(sent.id)
       return n ? new Map(m).set(sent.id, { ...n, version: 0 }) : m
@@ -539,7 +626,7 @@ export class NoteSync {
     this.clearLocalWork(sent.id)
     await this.removeEntry(sent.id)
     this.synced.set(sent.id, current!)
-    await this.store.putNotes([current!])
+    await this.persist(this.store.putNotes([current!]))
 
     // Both devices changed the note: try a three-way merge from the version both started at.
     const base = sent.base ? await this.decryptRow(sent.base) : null
@@ -585,15 +672,14 @@ export class NoteSync {
    * Import many notes: skip duplicates, encrypt locally, show them right away,
    * upload in batches. Batches that can't be sent are queued for later.
    */
-  importMany = async (parsed: ParsedNote[], onProgress?: (done: number, total: number) => void): Promise<ImportResult> => {
-    const seen = new Set([...this.snap.notes.values()].filter((n) => !n.trashedAt).map(dedupeKey))
-    const fresh = parsed.filter((p) => {
-      const key = dedupeKey(p)
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
+  importMany = async (
+    parsed: ParsedNote[],
+    onProgress?: (done: number, total: number) => void,
+    attach?: (fresh: ParsedNote[]) => Promise<ParsedNote[]>,
+  ): Promise<ImportResult> => {
+    let fresh = freshNotes(parsed, [...this.snap.notes.values()].filter((n) => !n.trashedAt))
     const result: ImportResult = { created: 0, queued: 0, duplicates: parsed.length - fresh.length, failed: 0 }
+    if (attach && fresh.length) fresh = await attach(fresh)
     if (!fresh.length) return result
 
     const prepared = await Promise.all(
@@ -604,11 +690,13 @@ export class NoteSync {
           body: p.body,
           color: p.color,
           labels: p.labels,
+          reminder: p.reminder,
           pinned: p.pinned && !p.archived,
           archived: p.archived,
           position: p.modifiedAt,
           importedCreatedAt: p.createdAt ?? p.modifiedAt,
           importedUpdatedAt: p.modifiedAt,
+          ...(p.extra && { extra: p.extra }),
         }
         const { ciphertext, iv } = await encryptNote(this.dek, note.id, toPayload(note))
         return { note, row: localRow(note, ciphertext, iv) }
@@ -621,7 +709,7 @@ export class NoteSync {
       for (const { note } of prepared) next.set(note.id, note)
       return next
     })
-    await this.store.putNotes(prepared.map((p) => p.row))
+    await this.persist(this.store.putNotes(prepared.map((p) => p.row)))
 
     const chunks = chunk(prepared, (p) => p.row.ciphertext.length + 200)
     let reachable = true
@@ -641,7 +729,7 @@ export class NoteSync {
           })
           const confirmed = part.filter(({ row }) => created.has(row.id)).map(({ row }) => ({ ...row, ...created.get(row.id)! }))
           for (const row of confirmed) this.synced.set(row.id, row)
-          await this.store.putNotes(confirmed)
+          await this.persist(this.store.putNotes(confirmed))
           result.created += res.created.length
           result.failed += res.skipped.length
           this.markSynced()
@@ -667,7 +755,7 @@ export class NoteSync {
       for (const { row } of part) {
         const entry: OutboxEntry = { id: row.id, kind: 'put', seq: ++this.seq, body: { ...toBatchItem(row), baseVersion: 0 } }
         this.outbox.set(row.id, entry)
-        await this.store.putOutbox(entry)
+        await this.persist(this.store.putOutbox(entry))
       }
       result.queued += part.length
       onProgress?.(result.created + result.queued + result.failed, prepared.length)
@@ -700,8 +788,10 @@ function sideOf(n: Note): MergeSide {
     archived: n.archived,
     trashedAt: n.trashedAt,
     position: n.position,
+    reminder: n.reminder,
     importedCreatedAt: n.importedCreatedAt,
     importedUpdatedAt: n.importedUpdatedAt,
+    extra: n.extra,
   }
 }
 

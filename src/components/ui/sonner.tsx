@@ -1,9 +1,14 @@
 import { Toaster as Sonner, type ToasterProps } from 'sonner'
+import { dirOf, useI18n } from '@/i18n'
 
 export function Toaster(props: ToasterProps) {
+  const { lang } = useI18n()
+  const dir = dirOf(lang)
   return (
     <Sonner
-      position="bottom-left"
+      // The start side, away from the New note button.
+      position={dir === 'rtl' ? 'bottom-right' : 'bottom-left'}
+      dir={dir}
       // Phones: sit above the New note button rather than on top of it.
       mobileOffset={{ bottom: 'calc(6rem + env(safe-area-inset-bottom))' }}
       toastOptions={{

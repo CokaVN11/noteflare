@@ -105,6 +105,73 @@ export function toggleChecklist(value: string, start: number, end: number): Edit
   return { from, to, text, selStart: from, selEnd: from + text.length }
 }
 
+const FENCE_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/
+
+interface CodeBlock {
+  /** Start of the opening fence line and end of the closing one (or of the text when it is never closed). */
+  from: number
+  to: number
+  /** The lines between the fences. */
+  inner: string
+  /** Where `inner` starts in the text. */
+  innerFrom: number
+}
+
+function codeBlocks(value: string): CodeBlock[] {
+  const blocks: CodeBlock[] = []
+  let pos = 0
+  let open: { from: number; fence: string; innerFrom: number } | null = null
+  for (const line of value.split('\n')) {
+    const m = FENCE_RE.exec(line)
+    if (open) {
+      if (m && m[1][0] === open.fence[0] && m[1].length >= open.fence.length && !m[2].trim()) {
+        blocks.push({ from: open.from, to: pos + line.length, innerFrom: open.innerFrom, inner: value.slice(open.innerFrom, Math.max(open.innerFrom, pos - 1)) })
+        open = null
+      }
+    } else if (m) {
+      open = { from: pos, fence: m[1], innerFrom: Math.min(value.length, pos + line.length + 1) }
+    }
+    pos += line.length + 1
+  }
+  if (open) blocks.push({ from: open.from, to: value.length, innerFrom: open.innerFrom, inner: value.slice(open.innerFrom) })
+  return blocks
+}
+
+/** True when the range lies inside a fenced code block (its fence lines included). */
+export function inCodeBlock(value: string, start: number, end = start) {
+  return codeBlocks(value).some((b) => b.from <= start && end <= b.to)
+}
+
+/** `text` as a fenced code block; the fence is longer than any run of backticks inside. */
+export function fenced(text: string) {
+  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((m) => m[0].length))
+  const fence = '`'.repeat(Math.max(3, longest + 1))
+  return `${fence}\n${text}\n${fence}`
+}
+
+/**
+ * Wraps the selected lines (or the current line, or nothing on an empty line)
+ * in a fenced code block. Inside a code block it removes the fences instead.
+ */
+export function toggleCodeBlock(value: string, start: number, end: number): Edit {
+  const block = codeBlocks(value).find((b) => b.from <= start && end <= b.to)
+  if (block) {
+    const shift = block.innerFrom - block.from
+    const at = Math.min(block.from + block.inner.length, Math.max(block.from, start - shift))
+    return start === end
+      ? { from: block.from, to: block.to, text: block.inner, selStart: at, selEnd: at }
+      : { from: block.from, to: block.to, text: block.inner, selStart: block.from, selEnd: block.from + block.inner.length }
+  }
+  const from = lineStart(value, start)
+  const to = lineEnd(value, end > start && value[end - 1] === '\n' ? end - 1 : end)
+  const body = value.slice(from, to)
+  const text = fenced(body)
+  const lead = text.indexOf('\n') + 1
+  return start === end
+    ? { from, to, text, selStart: start + lead, selEnd: start + lead }
+    : { from, to, text, selStart: from + lead, selEnd: from + lead + body.length }
+}
+
 /** Applies an edit to a string (used by tests and as a fallback). */
 export function applyEdit(value: string, e: Edit) {
   return value.slice(0, e.from) + e.text + value.slice(e.to)

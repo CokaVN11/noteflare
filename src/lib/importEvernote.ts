@@ -4,7 +4,7 @@
  * this turns each into the same shape the Markdown importer produces. Attachments
  * (`<resource>`, `<en-media>`) are not imported. Pure string parsing, so it runs anywhere.
  */
-import type { ParsedNote } from './importMarkdown'
+import type { ParsedNote } from './importFiles'
 
 const MAX_LABEL = 40
 
