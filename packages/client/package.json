@@ -1,7 +1,7 @@
 {
   "name": "@noteflare/client",
   "version": "0.17.0",
-  "description": "Client SDK for NoteFlare: end-to-end encrypted notes on Cloudflare. Encrypts and decrypts on your side.",
+  "description": "Client SDK for NoteFlare: your notes on Cloudflare, over a plain JSON API.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -13,11 +13,8 @@
   "sideEffects": false,
   "engines": { "node": ">=20" },
   "repository": { "type": "git", "url": "https://github.com/homielab/noteflare", "directory": "packages/client" },
-  "keywords": ["noteflare", "notes", "end-to-end-encryption", "cloudflare", "sdk"],
+  "keywords": ["noteflare", "notes", "cloudflare", "sdk"],
   "scripts": {
     "build": "tsc -p tsconfig.json"
-  },
-  "dependencies": {
-    "hash-wasm": "^4.12.0"
   }
 }

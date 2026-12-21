@@ -16,4 +16,4 @@
 - [ ] Schema changes are a new file in `migrations/`
 - [ ] `/api/v1` changes are backward compatible and reflected in `worker/openapi.ts` and `docs/API.md`
 - [ ] `CHANGELOG.md` updated under "Unreleased" if users will notice
-- [ ] No plaintext note content, passphrase or keys can reach the server or logs
+- [ ] No note content or tokens reach logs

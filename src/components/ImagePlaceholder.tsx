@@ -1,8 +1,8 @@
-import { CloudAlert, HardDrive, ImageOff, LockKeyhole, Paperclip, WifiOff, X, type LucideIcon } from 'lucide-react'
+import { CloudAlert, HardDrive, ImageOff, Paperclip, TriangleAlert, WifiOff, X, type LucideIcon } from 'lucide-react'
 import { useI18n, type MessageKey } from '@/i18n'
 import { cn } from '@/lib/utils'
 
-export type ImageFailure = 'offline' | 'network' | 'deleted' | 'disabled' | 'undecryptable'
+export type ImageFailure = 'offline' | 'network' | 'deleted' | 'disabled' | 'invalid'
 
 interface Props {
   state: 'loading' | 'uploading' | ImageFailure
@@ -26,7 +26,7 @@ const FAILURES: Record<ImageFailure, { icon: LucideIcon; message: MessageKey }> 
   network: { icon: CloudAlert, message: 'att.loadFailed' },
   deleted: { icon: ImageOff, message: 'att.deleted' },
   disabled: { icon: HardDrive, message: 'att.storageOff' },
-  undecryptable: { icon: LockKeyhole, message: 'att.undecryptable' },
+  invalid: { icon: TriangleAlert, message: 'att.invalid' },
 }
 
 /**

@@ -21,7 +21,6 @@ export class PushUnavailableError extends Error {}
 
 export function pushSupported(): boolean {
   return (
-    import.meta.env.VITE_DEMO !== '1' &&
     typeof navigator !== 'undefined' &&
     'serviceWorker' in navigator &&
     typeof window !== 'undefined' &&

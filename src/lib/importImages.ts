@@ -14,7 +14,7 @@ export interface AttachOptions {
   enabled: boolean
   /** The file an image of this note names, when the import contains it. */
   find: (note: ParsedNote, name: string) => File | undefined
-  /** Encrypts and uploads; resolves to the Markdown that shows the image. */
+  /** Uploads the image; resolves to the Markdown that shows the image. */
   upload: (file: File) => Promise<string>
   onProgress?: (done: number, total: number) => void
 }

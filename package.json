@@ -2,7 +2,7 @@
   "name": "noteflare",
   "private": true,
   "version": "0.17.0",
-  "description": "Keep your notes on Cloudflare. Keep them to yourself. Google Keep–style notes with end-to-end encryption on Cloudflare Workers + D1.",
+  "description": "Keep your notes on Cloudflare. Google Keep–style notes on Cloudflare Workers + D1, readable by your own server for search and automation.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -12,7 +12,6 @@
   "keywords": [
     "notes",
     "google-keep",
-    "end-to-end-encryption",
     "cloudflare-workers",
     "cloudflare-d1",
     "cloudflare-access",
@@ -27,11 +26,9 @@
     "dev": "vite",
     "dev:api": "wrangler dev --port 8787",
     "build": "tsc -b && vite build",
-    "build:demo": "tsc -b && VITE_DEMO=1 vite build",
-    "dev:demo": "VITE_DEMO=1 vite",
     "typecheck": "tsc -b && tsc -p packages/client/tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:critical": "vitest run tests/crypto.test.ts tests/sync.test.ts tests/merge.test.ts tests/auth.test.ts tests/setup.test.ts tests/tokens.test.ts tests/passkeys.test.ts tests/rememberDevice.test.ts tests/shares.test.ts tests/backups.test.ts tests/export.test.ts tests/attachments.test.ts tests/selfUpdate.test.ts tests/sdkUnknownFields.test.ts",
+    "test:critical": "vitest run tests/sync.test.ts tests/merge.test.ts tests/auth.test.ts tests/setup.test.ts tests/tokens.test.ts tests/notes-api.test.ts tests/posts-api.test.ts tests/search-api.test.ts tests/push.test.ts tests/export.test.ts tests/attachments.test.ts tests/selfUpdate.test.ts tests/sdkUnknownFields.test.ts",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "deploy": "bun run build && wrangler deploy && bun run db:migrate:remote",
@@ -43,7 +40,7 @@
   "cloudflare": {
     "bindings": {
       "DB": {
-        "description": "D1 database that stores encrypted notes. Created automatically."
+        "description": "D1 database that stores your notes. Created automatically."
       },
       "ACCESS_TEAM_DOMAIN": {
         "description": "Keep todo. On first open, NoteFlare sets up the Cloudflare Access login for you. Only for a manual setup: your Zero Trust team domain, e.g. https://myteam.cloudflareaccess.com."
@@ -53,6 +50,9 @@
       },
       "UPDATE_CHECK_REPO": {
         "description": "GitHub repository checked for new NoteFlare releases (owner/repo). Set it to your fork, or to off to disable the check."
+      },
+      "AI": {
+        "description": "Workers AI, used to embed notes so search can match meaning. Note text is sent to Cloudflare Workers AI. Remove the binding from wrangler.jsonc to turn it off."
       },
       "ACCESS_AUD": {
         "description": "Keep todo. NoteFlare fills it in during its first-run setup. Only for a manual setup: the AUD tag of your Access application."
@@ -66,7 +66,6 @@
     "@tanstack/markdown": "^1.2.1",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
-    "hash-wasm": "^4.13.0",
     "hono": "^5.0.2",
     "idb": "^8.0.4",
     "jose": "^6.3.1",

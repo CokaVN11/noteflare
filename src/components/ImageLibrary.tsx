@@ -17,7 +17,6 @@ import {
   downloadAttachment,
   gridObjectUrl,
   ImageLoadError,
-  useAttachments,
 } from '@/lib/attachments'
 import { inView } from '@/lib/inView'
 import { filterLibrary, libraryLabels, type Library, type LibraryItem } from '@/lib/library'
@@ -64,7 +63,6 @@ function OpenNote({ notes, onOpen }: { notes: Note[]; onOpen: (id: string) => vo
 
 function LibraryTile({ item, onOpen }: { item: LibraryItem; onOpen: () => void }) {
   const { t } = useI18n()
-  const dek = useAttachments()?.dek
   const ref = useRef<HTMLDivElement>(null)
   const [seen, setSeen] = useState(false)
   const [state, setState] = useState<{ url?: string; failure?: ImageFailure }>({})
@@ -78,20 +76,16 @@ function LibraryTile({ item, onOpen }: { item: LibraryItem; onOpen: () => void }
 
   useEffect(() => {
     if (!seen) return
-    if (!dek) {
-      setState({ failure: 'undecryptable' })
-      return
-    }
     let live = true
     setState({})
-    gridObjectUrl(dek, item.src).then(
+    gridObjectUrl(item.src).then(
       (url) => live && setState({ url }),
       (err) => live && setState({ failure: err instanceof ImageLoadError ? err.reason : 'network' }),
     )
     return () => {
       live = false
     }
-  }, [dek, item.src, attempt, seen])
+  }, [item.src, attempt, seen])
 
   const offline = state.failure === 'offline'
   useEffect(() => {
@@ -127,14 +121,13 @@ function LibraryTile({ item, onOpen }: { item: LibraryItem; onOpen: () => void }
 
 function FileRow({ item, onOpenNote }: { item: LibraryItem; onOpenNote: (id: string) => void }) {
   const { t } = useI18n()
-  const dek = useAttachments()?.dek
   const [busy, setBusy] = useState(false)
 
   const handleDownload = async () => {
-    if (!dek || busy) return
+    if (busy) return
     setBusy(true)
     try {
-      await downloadAttachment(dek, item.id, item.name)
+      await downloadAttachment(item.id, item.name)
     } catch {
       toast.error(t('att.downloadFailed'))
     } finally {
@@ -151,9 +144,8 @@ function FileRow({ item, onOpenNote }: { item: LibraryItem; onOpenNote: (id: str
         type="button"
         title={t('att.download')}
         aria-busy={busy}
-        disabled={!dek}
         onClick={handleDownload}
-        className="flex min-w-0 flex-1 items-center gap-3 text-start outline-none rounded-md focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-60"
+        className="flex min-w-0 flex-1 items-center gap-3 text-start outline-none rounded-md focus-visible:ring-[3px] focus-visible:ring-ring/50"
       >
         <Paperclip className="size-4 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">

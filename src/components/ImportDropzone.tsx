@@ -27,7 +27,7 @@ export interface ImportHandle {
 }
 
 interface Props {
-  /** Disabled while a dialog is open or the notebook is locked. */
+  /** Disabled while a dialog is open. */
   enabled: boolean
   images: {
     enabled: boolean
@@ -43,7 +43,7 @@ interface Props {
 
 /**
  * Drop a folder (Markdown files or a Google Keep export) or .md files anywhere on the page to import it.
- * Files are read and parsed in the browser; the store encrypts before upload.
+ * Files are read and parsed in the browser; the store uploads them afterwards.
  */
 export const ImportDropzone = forwardRef<ImportHandle, Props>(function ImportDropzone({ enabled, images, onImport, onDone }, ref) {
   const { t } = useI18n()

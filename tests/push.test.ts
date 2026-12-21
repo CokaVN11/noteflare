@@ -71,18 +71,18 @@ function fakeDb() {
         })
       return { results }
     }
-    if (sql.startsWith('SELECT id, ciphertext') && sql.includes('FROM notes')) {
+    if (sql.startsWith('SELECT id, title, body') && sql.includes('FROM notes')) {
       const n = notes.find((x) => x.user === a[0] && x.id === a[1])
-      return { first: n ? { id: n.id, ciphertext: 'Y3Q=', iv: 'aXY=', pinned: 0, archived: 0, trashed_at: n.trashedAt, position: 0, version: 2, created_at: 1, updated_at: 1 } : null }
+      return { first: n ? { id: n.id, title: 'Note', body: '', color: 'default', labels: '[]', reminder: null, imported_created_at: null, imported_updated_at: null, extra: null, pinned: 0, archived: 0, trashed_at: n.trashedAt, position: 0, version: 2, created_at: 1, updated_at: 1 } : null }
     }
     if (sql.startsWith('UPDATE notes SET')) {
       const n = notes.find((x) => x.user === a[a.length - 3] && x.id === a[a.length - 2])
       if (!n) return { changes: 0 }
-      n.trashedAt = a[4] as number | null
+      n.trashedAt = a[10] as number | null // the eleventh column of the update: trashed_at
       return { changes: 1 }
     }
     if (sql.startsWith('DELETE FROM notes WHERE user_id')) return drop(notes, (n) => n.user === a[0] && n.id === a[1] && n.trashedAt !== null)
-    if (sql.startsWith('DELETE FROM shares')) return { changes: 0 }
+    if (sql.startsWith('DELETE FROM note_embeddings')) return { changes: 0 }
     throw new Error(`unexpected SQL: ${sql}`)
   }
   const stmt = (sql: string, args: unknown[] = []) => ({
@@ -244,7 +244,7 @@ describe('the endpoints', () => {
 
     // Note moved to the trash from any device, then deleted for good.
     await call(db, 'PUT', '/api/push/subscription', subscribeBody(d, both))
-    const trashed = await call(db, 'PUT', `/api/notes/${NOTE_A}`, { ciphertext: 'Y3Q=', iv: 'aXY=', pinned: false, archived: false, trashedAt: Date.now(), position: 0, baseVersion: 1 })
+    const trashed = await call(db, 'PUT', `/api/notes/${NOTE_A}`, { title: 'Note', body: '', color: 'default', labels: [], pinned: false, archived: false, trashedAt: Date.now(), position: 0, baseVersion: 1 })
     expect(trashed.status).toBe(200)
     expect(db.rems.map((r) => r.note_id)).toEqual([NOTE_B])
     db.rems.push({ subscription_id: 'x', user_id: ME, note_id: NOTE_A, due_at: dueAt })

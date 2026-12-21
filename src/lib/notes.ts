@@ -12,17 +12,17 @@ export type { SyncStatus, ImportResult } from './sync/engine'
 /** How often to retry while offline or with unsynced changes (the `online` event isn't always reliable). */
 const RETRY_MS = 5_000
 
-/** The device-storage warning is shown once per page load, not after every unlock. */
+/** The device-storage warning is shown once per page load, not after every sync. */
 let storageWarned = false
 
 /**
  * React binding for the offline-first sync engine: notes come from the
  * on-device cache first, edits are queued and pushed when a connection exists.
  */
-export function useNotes(dek: CryptoKey) {
+export function useNotes() {
   const engine = useMemo(
     () =>
-      new NoteSync(dek, api, localStore, {
+      new NoteSync(api, localStore, {
         onConflict: () => toast(t('store.conflict')),
         onMerged: () => toast(t('store.merged')),
         onRejected: () => toast.error(t('store.saveFailed')),
@@ -35,13 +35,13 @@ export function useNotes(dek: CryptoKey) {
         },
         conflictTitle: (title) => (title ? t('store.conflictCopy', { title }) : t('store.conflictUntitled')),
       }),
-    [dek],
+    [],
   )
   const snap = useSyncExternalStore(engine.subscribe, engine.getSnapshot)
 
   useEffect(() => {
     void engine.start()
-    const stopLive = import.meta.env.VITE_DEMO === '1' ? () => {} : startLiveSync(() => void engine.sync())
+    const stopLive = startLiveSync(() => void engine.sync())
 
     const onOnline = () => void engine.sync({ reconcile: true })
     const onOffline = () => engine.markOffline()

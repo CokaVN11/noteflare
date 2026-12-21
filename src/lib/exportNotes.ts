@@ -1,12 +1,8 @@
 /**
- * Getting notes out of NoteFlare:
- * - Markdown export: readable files with frontmatter that the importer reads back.
- * - Encrypted backup: the ciphertext and wrapped keys exactly as the server stores them,
- *   so the file is as unreadable as the database without the passphrase.
+ * Getting notes out of NoteFlare as Markdown: readable files with frontmatter
+ * that the importer reads back.
  */
-import type { EncryptedNote, VaultRecord } from '../../shared/types'
-import { decryptNote, noteDates } from './crypto'
-import type { ParsedNote } from './importFiles'
+import { noteDates } from '../../shared/types'
 import type { Note } from './noteModel'
 import type { ZipEntry } from './zip'
 
@@ -66,90 +62,6 @@ export function markdownEntries(notes: Note[], root = 'NoteFlare', attachments?:
         : n.body
       return { name: `${folder}/${name}.md`, data: enc.encode(toMarkdownFile({ ...n, body })), modifiedAt: noteDates(n).updatedAt }
     })
-}
-
-// ---------------------------------------------------------------- encrypted backup
-
-export const BACKUP_FORMAT = 'noteflare-backup'
-
-export interface BackupFile {
-  format: typeof BACKUP_FORMAT
-  version: 1
-  exportedAt: string
-  /** The wrapped keys. Useless without the passphrase or the recovery code. */
-  vault: VaultRecord
-  notes: EncryptedNote[]
-}
-
-export function buildBackup(vault: VaultRecord, notes: EncryptedNote[], now = new Date()): BackupFile {
-  return { format: BACKUP_FORMAT, version: 1, exportedAt: now.toISOString(), vault, notes }
-}
-
-export class InvalidBackupError extends Error {
-  constructor() {
-    super('Not a NoteFlare backup')
-    this.name = 'InvalidBackupError'
-  }
-}
-
-export function parseBackup(text: string): BackupFile {
-  let data: unknown
-  try {
-    data = JSON.parse(text)
-  } catch {
-    throw new InvalidBackupError()
-  }
-  const b = data as Partial<BackupFile> | null
-  const ok =
-    !!b &&
-    b.format === BACKUP_FORMAT &&
-    b.version === 1 &&
-    !!b.vault &&
-    typeof b.vault.wrappedDek === 'string' &&
-    typeof b.vault.recoveryDek === 'string' &&
-    !!b.vault.kdf &&
-    Array.isArray(b.notes) &&
-    b.notes.every((n) => !!n && typeof n.id === 'string' && typeof n.ciphertext === 'string' && typeof n.iv === 'string')
-  if (!ok) throw new InvalidBackupError()
-  return b as BackupFile
-}
-
-/** True when `dek` is the key this backup was made with. */
-export async function canDecryptBackup(backup: BackupFile, dek: CryptoKey): Promise<boolean> {
-  const first = backup.notes[0]
-  if (!first) return true
-  try {
-    await decryptNote(dek, first.id, first.ciphertext, first.iv)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * Decrypt a backup into notes the importer can add. Notes that were in the trash are
- * left out; a note that fails to decrypt is counted, not fatal.
- */
-export async function decryptBackup(backup: BackupFile, dek: CryptoKey): Promise<{ notes: ParsedNote[]; failed: number }> {
-  const notes: ParsedNote[] = []
-  let failed = 0
-  for (const row of backup.notes) {
-    if (row.trashedAt) continue
-    try {
-      const payload = await decryptNote(dek, row.id, row.ciphertext, row.iv)
-      notes.push({
-        ...payload,
-        originalId: row.id,
-        pinned: !!row.pinned,
-        archived: !!row.archived,
-        modifiedAt: Number.isFinite(row.position) ? row.position : Date.now(),
-        sourcePath: row.id,
-      })
-    } catch {
-      failed++
-    }
-  }
-  return { notes, failed }
 }
 
 // ---------------------------------------------------------------- download
