@@ -60,10 +60,16 @@ interface IndexRow {
 }
 
 /**
+ * Stored for a note with nothing to embed. One byte, not zero: an empty blob is bound as NULL by some SQLite
+ * drivers (Node 22) and then breaks the NOT NULL column. decode() reads one byte as a vector of length 0, which no query matches.
+ */
+const NO_VECTOR = new ArrayBuffer(1)
+
+/**
  * Bring the stored vectors of these notes in line with the notes:
  * a note in the trash has none; a note whose text did not change since its vector was made keeps it
  * (only the version it belongs to moves up); any other note is embedded in one call to Workers AI.
- * A note with nothing to embed gets an empty vector, so it is not looked at again until it changes.
+ * A note with nothing to embed gets NO_VECTOR (a vector of length 0), so it is not looked at again until it changes.
  * Does nothing without the AI binding. Throws when Workers AI fails; callers decide what that means.
  */
 export async function indexNotes(env: SearchEnv, user: string, ids: string[]): Promise<number> {
@@ -96,7 +102,7 @@ export async function indexNotes(env: SearchEnv, user: string, ids: string[]): P
       if ((row.stored_at ?? 0) < row.updated_at) {
         quick.push(DB.prepare('UPDATE note_embeddings SET updated_at = ? WHERE user_id = ? AND note_id = ? AND updated_at < ?').bind(row.updated_at, user, row.id, row.updated_at))
       }
-    } else if (!text) quick.push(upsert.bind(user, row.id, new ArrayBuffer(0), EMBED_MODEL, hash, row.updated_at))
+    } else if (!text) quick.push(upsert.bind(user, row.id, NO_VECTOR, EMBED_MODEL, hash, row.updated_at))
     else todo.push({ row, text, hash })
   }
   if (quick.length) await DB.batch(quick)
