@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createVault, encryptNote, unlockWithPassphrase } from '../src/lib/crypto'
-import { buildBackup, canDecryptBackup, decryptBackup, InvalidBackupError, markdownEntries, parseBackup, toMarkdownFile } from '../src/lib/exportNotes'
+import { markdownEntries, toMarkdownFile } from '../src/lib/exportNotes'
 import { parseMarkdown } from '../src/lib/importMarkdown'
 import { emptyNote, type Note } from '../src/lib/noteModel'
 import { crc32, makeZip } from '../src/lib/zip'
@@ -60,39 +59,5 @@ describe('makeZip', () => {
     expect(view.getUint32(eocd, true)).toBe(0x06054b50)
     expect(view.getUint16(eocd + 10, true)).toBe(1)
     expect(view.getUint32(view.getUint32(eocd + 16, true), true)).toBe(0x02014b50)
-  })
-})
-
-describe('encrypted backup', () => {
-  it('restores with the same key, and with the passphrase after the key is gone', async () => {
-    const { record, dek } = await createVault('correct horse battery staple')
-    const a = note({ title: 'A', body: 'alpha', labels: ['x'], pinned: true, position: 5, reminder: 1_700_000_000_000 })
-    const trashed = note({ title: 'T', trashedAt: 1 })
-    const rows = await Promise.all(
-      [a, trashed].map(async (n) => ({
-        ...(await encryptNote(dek, n.id, { title: n.title, body: n.body, color: n.color, labels: n.labels, reminder: n.reminder })),
-        id: n.id, pinned: n.pinned, archived: n.archived, trashedAt: n.trashedAt, position: n.position, version: 1, createdAt: 1, updatedAt: 2,
-      })),
-    )
-    const file = JSON.stringify(buildBackup(record, rows))
-    expect(file).not.toContain('alpha')
-
-    const backup = parseBackup(file)
-    expect(await canDecryptBackup(backup, dek)).toBe(true)
-    const restored = await decryptBackup(backup, dek)
-    expect(restored.failed).toBe(0)
-    expect(restored.notes).toHaveLength(1)
-    expect(restored.notes[0]).toMatchObject({ title: 'A', body: 'alpha', labels: ['x'], pinned: true, modifiedAt: 5, reminder: 1_700_000_000_000 })
-
-    const other = (await createVault('another passphrase entirely')).dek
-    expect(await canDecryptBackup(backup, other)).toBe(false)
-    const fromPassphrase = await unlockWithPassphrase(backup.vault, 'correct horse battery staple')
-    expect((await decryptBackup(backup, fromPassphrase)).notes[0].title).toBe('A')
-  }, 60_000)
-
-  it('rejects files that are not a backup', () => {
-    expect(() => parseBackup('nope')).toThrow(InvalidBackupError)
-    expect(() => parseBackup('{"format":"other"}')).toThrow(InvalidBackupError)
-    expect(() => parseBackup(JSON.stringify({ format: 'noteflare-backup', version: 1, vault: {}, notes: [] }))).toThrow(InvalidBackupError)
   })
 })

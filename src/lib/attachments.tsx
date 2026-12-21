@@ -1,6 +1,6 @@
 /**
- * Encrypted attachments. A file is encrypted on this device, stored by the server as an
- * opaque blob, and referenced from a note as ordinary Markdown:
+ * Attachments. A file is stored by the server as an object of its own and referenced from
+ * a note as ordinary Markdown:
  *
  *   ![photo](/api/blobs/<id>)             an image, shown in the note
  *   [report.pdf (1.2 MB)](/api/blobs/<id>)   any other file, shown as a chip that downloads it
@@ -8,24 +8,22 @@
  * An image link may end with `#w=<width>&h=<height>` (pixels): the app writes it for new
  * uploads so the box is reserved before the image loads. It never reaches the server, is
  * optional, and readers ignore keys they don't know. `&t=<id>` names the image's thumbnail:
- * a small version made at upload, encrypted and stored as a blob of its own. It is deleted
+ * a small version made at upload and stored as a blob of its own. It is deleted
  * with its image, is not part of exports, and a link without one (or whose thumbnail is
  * gone) uses the full image.
  *
- * Rendering an image fetches the blob, decrypts it and shows it from a local object URL.
- * Downloaded blobs are kept on the device as ciphertext (`blobCache.ts`), so an image seen
- * once shows offline.
- * A file is fetched and decrypted only when its chip is clicked; its name and type live
- * inside the ciphertext. The feature is on only when the deployment has an R2 bucket bound
+ * Rendering an image fetches it and shows it from a local object URL. Downloaded images are
+ * kept on the device (`blobCache.ts`), so an image seen once shows offline.
+ * A file is fetched only when its chip is clicked and is always saved as a download, never
+ * opened inside the app. The feature is on only when the deployment has an R2 bucket bound
  * (see wrangler.jsonc).
  */
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { Paperclip } from 'lucide-react'
 import { toast } from 'sonner'
 import { ATTACHMENT_TYPES, MAX_ATTACHMENT_BYTES } from '../../shared/types'
-import { api, ApiError } from './api'
-import { blobCache, type BlobCache, type BlobKind } from './blobCache'
-import { decryptBlob, encryptBlob } from './crypto'
+import { api, ApiError, type DownloadedBlob } from './api'
+import { blobCache, type BlobCache, type BlobKind, type CachedImage } from './blobCache'
 import { downloadFile } from './exportNotes'
 import { imageAlt } from './importFiles'
 import { useI18n } from '../i18n'
@@ -90,7 +88,8 @@ export function gridSource(src: unknown): { id: string; kind: BlobKind; full: st
   return thumb && thumb !== full ? { id: thumb, kind: 'thumb', full } : { id: full, kind: 'full', full }
 }
 
-type Attachment = Awaited<ReturnType<typeof decryptBlob>>
+/** A downloaded attachment: its bytes and type, and for a file that is not an image, the name it was uploaded under. */
+export type Attachment = DownloadedBlob
 const isImage = (type: string) => (ATTACHMENT_TYPES as readonly string[]).includes(type)
 /** The extension of a stored file's name, if it is a plain one. */
 const extensionOf = (name: string) => /\.([a-z0-9]{1,10})$/i.exec(name)?.[1].toLowerCase()
@@ -122,20 +121,13 @@ export class AttachmentError extends Error {
   }
 }
 
-/** Decrypted images of this session, as object URLs. Cleared when the notebook locks. */
+/** Images of this session, as object URLs. Cleared on sign-out. */
 const urls = new Map<string, Promise<string>>()
 
-/** Download and decrypt an attachment of any kind. A copy already on this device is used first. */
-export async function loadAttachment(dek: CryptoKey, id: string) {
+/** Download an attachment of any kind. A copy already on this device is used first. */
+export async function loadAttachment(id: string): Promise<Attachment> {
   const cached = await blobCache.get(id)
-  if (cached) {
-    try {
-      return await decryptBlob(dek, id, cached)
-    } catch {
-      await blobCache.delete([id])
-    }
-  }
-  return decryptBlob(dek, id, await api.getBlob(id))
+  return cached ?? api.getBlob(id)
 }
 
 export type { ImageFailure }
@@ -146,43 +138,36 @@ export class ImageLoadError extends Error {
 }
 
 export interface ImageDeps {
-  getBlob: (id: string) => Promise<Uint8Array>
+  getBlob: (id: string) => Promise<Attachment>
   online: () => boolean
   cache?: Pick<BlobCache, 'get' | 'put' | 'delete'>
 }
 
 /**
- * Decrypt an image from this device's cache, or download it and keep its ciphertext there.
+ * An image from this device's cache, or downloaded and then kept there.
  * A failure always throws an `ImageLoadError` that says why; `offline` means offline and
  * not on this device. Exported for tests.
  */
 export async function loadImage(
-  dek: CryptoKey,
   id: string,
   deps: ImageDeps = { getBlob: api.getBlob, online: () => navigator.onLine !== false },
   kind: BlobKind = 'full',
 ) {
   const cache = deps.cache ?? blobCache
-  const open = async (blob: Uint8Array) => {
-    let image: Attachment
-    try {
-      image = await decryptBlob(dek, id, blob)
-    } catch {
-      throw new ImageLoadError('undecryptable')
-    }
-    // Only image types are ever shown; anything else in a blob is treated as unreadable.
-    if (!isImage(image.type)) throw new ImageLoadError('undecryptable')
-    return image
+  // Only image types are ever shown; anything else stored under an image link is treated as invalid.
+  const open = (blob: CachedImage): CachedImage => {
+    if (!isImage(blob.type)) throw new ImageLoadError('invalid')
+    return blob
   }
   const cached = await cache.get(id)
   if (cached) {
     try {
-      return await open(cached)
+      return open(cached)
     } catch {
       await cache.delete([id]) // a damaged copy: get it again
     }
   }
-  let blob: Uint8Array
+  let blob: Attachment
   try {
     blob = await deps.getBlob(id)
   } catch (err) {
@@ -193,29 +178,29 @@ export async function loadImage(
     }
     throw new ImageLoadError(deps.online() ? 'network' : 'offline')
   }
-  const image = await open(blob)
-  await cache.put(id, blob, kind) // only what decrypted, and only as ciphertext
-  return image
+  const image = open(blob)
+  await cache.put(id, { bytes: image.bytes, type: image.type }, kind) // only images
+  return { bytes: image.bytes, type: image.type }
 }
 
 /** The image a grid shows for an image link: its thumbnail, or the full image when there is none or it can't be loaded. */
-export async function loadGridImage(dek: CryptoKey, src: string, deps?: ImageDeps) {
+export async function loadGridImage(src: string, deps?: ImageDeps) {
   const source = gridSource(src)
   if (!source) throw new ImageLoadError('deleted')
   if (source.kind === 'thumb') {
     try {
-      return await loadImage(dek, source.id, deps, 'thumb')
+      return await loadImage(source.id, deps, 'thumb')
     } catch {
       /* fall back to the full image */
     }
   }
-  return loadImage(dek, source.full, deps, 'full')
+  return loadImage(source.full, deps, 'full')
 }
 
-function attachmentObjectUrl(dek: CryptoKey, id: string): Promise<string> {
+function attachmentObjectUrl(id: string): Promise<string> {
   let url = urls.get(id)
   if (!url) {
-    url = loadImage(dek, id).then((image) => URL.createObjectURL(new Blob([image.bytes], { type: image.type })))
+    url = loadImage(id).then((image) => URL.createObjectURL(new Blob([image.bytes], { type: image.type })))
     urls.set(id, url)
     url.catch(() => urls.delete(id)) // let a later render try again
   }
@@ -223,15 +208,15 @@ function attachmentObjectUrl(dek: CryptoKey, id: string): Promise<string> {
 }
 
 /** Object URL of what a grid shows for an image link: its thumbnail, or the full image when there is none or it can't be loaded. */
-export function gridObjectUrl(dek: CryptoKey, src: string): Promise<string> {
+export function gridObjectUrl(src: string): Promise<string> {
   const source = gridSource(src)
   if (!source) return Promise.reject(new ImageLoadError('deleted'))
-  if (source.kind === 'full') return attachmentObjectUrl(dek, source.full)
+  if (source.kind === 'full') return attachmentObjectUrl(source.full)
   let url = urls.get(source.id)
   if (!url) {
-    url = loadImage(dek, source.id, undefined, 'thumb')
+    url = loadImage(source.id, undefined, 'thumb')
       .then((image) => URL.createObjectURL(new Blob([image.bytes], { type: image.type })))
-      .catch(() => attachmentObjectUrl(dek, source.full))
+      .catch(() => attachmentObjectUrl(source.full))
     urls.set(source.id, url)
     url.catch(() => urls.delete(source.id))
   }
@@ -260,7 +245,7 @@ export interface ImageInfo {
   /** Pixel size, when the browser can tell. */
   size?: { w: number; h: number }
   /** A small version; absent when the image is already small, is an animated GIF, or can't be made. */
-  thumb?: { bytes: Uint8Array; type: string }
+  thumb?: { bytes: Uint8Array<ArrayBuffer>; type: string }
 }
 
 /** Measure an image file and make its thumbnail. Never throws. */
@@ -303,20 +288,19 @@ async function inspectImage(file: File, bytes: Uint8Array): Promise<ImageInfo> {
 export interface UploadDeps {
   putBlob: typeof api.putBlob
   deleteBlob: (id: string) => Promise<void>
-  inspect: (file: File, bytes: Uint8Array) => Promise<ImageInfo>
+  inspect: (file: File, bytes: Uint8Array<ArrayBuffer>) => Promise<ImageInfo>
   cache: Pick<BlobCache, 'put' | 'delete'>
 }
 
 /**
- * Encrypt and upload a file; returns the Markdown that shows it. Images the app can
+ * Upload a file; returns the Markdown that shows it. Images the app can
  * display go inline, everything else becomes a link that downloads the file.
- * An image also gets a thumbnail, encrypted and uploaded as a second blob and named in
+ * An image also gets a thumbnail, uploaded as a second blob and named in
  * the link (`t=`); a thumbnail that can't be made or stored never fails the upload.
  * Aborting `signal` cancels the upload and throws an AbortError; a blob that may have
  * reached the server is deleted.
  */
 export async function uploadAttachment(
-  dek: CryptoKey,
   file: File,
   opts?: { onProgress?: (fraction: number) => void; signal?: AbortSignal },
   deps: Partial<UploadDeps> = {},
@@ -327,11 +311,10 @@ export async function uploadAttachment(
   const bytes = new Uint8Array(await file.arrayBuffer())
   const label = (text: string) => text.replace(/[[\]\n\r]/g, ' ').trim()
   const image = isImage(file.type)
-  const blob = image ? await encryptBlob(dek, id, bytes, file.type) : await encryptBlob(dek, id, bytes, file.type || 'application/octet-stream', file.name)
   const aborted = () => new DOMException('Aborted', 'AbortError')
   const remove = (blobId: string) => void deleteBlob(blobId).catch(() => {})
   try {
-    await putBlob(id, blob, opts)
+    await putBlob(id, file, image ? opts : { ...opts, fileName: file.name })
   } catch (err) {
     if (opts?.signal?.aborted) remove(id)
     throw err
@@ -347,9 +330,8 @@ export async function uploadAttachment(
   if (thumb) {
     const candidate = crypto.randomUUID()
     try {
-      const small = await encryptBlob(dek, candidate, thumb.bytes, thumb.type)
-      await putBlob(candidate, small, opts?.signal ? { signal: opts.signal } : undefined)
-      await cache.put(candidate, small, 'thumb')
+      await putBlob(candidate, new Blob([thumb.bytes], { type: thumb.type }), opts?.signal ? { signal: opts.signal } : undefined)
+      await cache.put(candidate, { bytes: thumb.bytes, type: thumb.type }, 'thumb')
       thumbId = candidate
     } catch {
       remove(candidate) // it may have reached the server; the link goes without it
@@ -361,7 +343,7 @@ export async function uploadAttachment(
       throw aborted()
     }
   }
-  await cache.put(id, blob, 'full') // shows offline from now on
+  await cache.put(id, { bytes, type: file.type }, 'full') // shows offline from now on
   urls.set(id, Promise.resolve(URL.createObjectURL(file))) // no need to download what we just sent
   return `![${imageAlt(file.name)}](${attachmentUrl(id, size, thumbId)})`
 }
@@ -379,7 +361,6 @@ export function deleteAttachments(ids: string[], deps: { deleteBlob: (id: string
 // ---------------------------------------------------------------- React
 
 export interface AttachmentsState {
-  dek: CryptoKey
   /** False when the deployment has no attachment storage: existing links still render if they can. */
   enabled: boolean
 }
@@ -389,23 +370,21 @@ export const useAttachments = () => useContext(AttachmentsContext)
 
 /** An attachment inside rendered Markdown. */
 export function AttachmentImage({ id, alt, width, height }: { id: string; alt?: string; width?: number; height?: number }) {
-  const dek = useAttachments()?.dek
   const [state, setState] = useState<{ url?: string; failure?: ImageFailure }>({})
   const [attempt, setAttempt] = useState(0)
   const retry = () => setAttempt((n) => n + 1)
 
   useEffect(() => {
-    if (!dek) return setState({ failure: 'undecryptable' })
     let live = true
     setState({})
-    attachmentObjectUrl(dek, id).then(
+    attachmentObjectUrl(id).then(
       (url) => live && setState({ url }),
       (err) => live && setState({ failure: err instanceof ImageLoadError ? err.reason : 'network' }),
     )
     return () => {
       live = false
     }
-  }, [dek, id, attempt])
+  }, [id, attempt])
 
   // Offline: load again as soon as the connection is back.
   const offline = state.failure === 'offline'
@@ -419,27 +398,26 @@ export function AttachmentImage({ id, alt, width, height }: { id: string; alt?: 
   return <ImagePlaceholder state={state.failure ?? 'loading'} alt={alt} width={width} height={height} onRetry={retry} />
 }
 
-/** Download, decrypt and save a file attachment. `label` names it when the file carries no name. Throws when it can't be loaded. */
-export async function downloadAttachment(dek: CryptoKey, id: string, label: string): Promise<void> {
-  const file = await loadAttachment(dek, id)
-  // Always saved as a download with a neutral type: a decrypted file never opens inside the app's origin.
+/** Download and save a file attachment. `label` names it when the file carries no name. Throws when it can't be loaded. */
+export async function downloadAttachment(id: string, label: string): Promise<void> {
+  const file = await loadAttachment(id)
+  // Always saved as a download with a neutral type: a file never opens inside the app's origin.
   downloadFile(attachmentDownloadName(file, label.replace(/\s*\([^()]*\)\s*$/, '')), file.bytes, 'application/octet-stream')
 }
 
 /**
  * A file attachment inside rendered Markdown: a chip showing the link's text (name and size).
- * Clicking it downloads, decrypts and saves the file under the name stored inside it.
+ * Clicking it downloads and saves the file under the name it was uploaded with.
  */
 export function AttachmentFile({ id, children }: { id: string; children?: ReactNode }) {
   const { t } = useI18n()
-  const dek = useAttachments()?.dek
   const [busy, setBusy] = useState(false)
 
   const download = async (label: string) => {
-    if (!dek || busy) return
+    if (busy) return
     setBusy(true)
     try {
-      await downloadAttachment(dek, id, label)
+      await downloadAttachment(id, label)
     } catch {
       toast.error(t('att.downloadFailed'))
     } finally {
@@ -452,7 +430,6 @@ export function AttachmentFile({ id, children }: { id: string; children?: ReactN
       type="button"
       className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-foreground/[0.07] px-2 py-1 align-middle text-sm hover:bg-foreground/[0.12] disabled:opacity-60"
       title={t('att.download')}
-      disabled={!dek}
       aria-busy={busy}
       onClick={(e) => {
         e.stopPropagation()

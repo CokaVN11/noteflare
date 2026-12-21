@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 import worker from '../worker/index'
-import { createVault, decryptBlob, encryptBlob } from '../src/lib/crypto'
 import {
   attachmentDownloadName,
   attachmentExportName,
@@ -31,71 +30,9 @@ const ID_B = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 const bytes = (s: string) => new TextEncoder().encode(s)
 const text = (b: Uint8Array) => new TextDecoder().decode(b)
 
-describe('attachment encryption', () => {
-  it('round-trips the image and its type, and hides both from the server', async () => {
-    const { dek } = await createVault('correct horse battery staple')
-    const blob = await encryptBlob(dek, ID_A, bytes('PNGDATA-secret'), 'image/png')
-    expect(text(blob)).not.toContain('image/png')
-    expect(text(blob)).not.toContain('secret')
-    const back = await decryptBlob(dek, ID_A, blob)
-    expect(back.type).toBe('image/png')
-    expect(text(back.bytes)).toBe('PNGDATA-secret')
-  }, 30_000)
-
-  it('refuses a blob served under another id, a tampered blob and another key', async () => {
-    const { dek } = await createVault('correct horse battery staple')
-    const other = (await createVault('another passphrase entirely')).dek
-    const blob = await encryptBlob(dek, ID_A, bytes('x'), 'image/png')
-    await expect(decryptBlob(dek, ID_B, blob)).rejects.toThrow()
-    await expect(decryptBlob(other, ID_A, blob)).rejects.toThrow()
-    const tampered = blob.slice()
-    tampered[tampered.length - 1] ^= 1
-    await expect(decryptBlob(dek, ID_A, tampered)).rejects.toThrow()
-  }, 60_000)
-
-  it('never reports a type that is not an accepted image', async () => {
-    const { dek } = await createVault('correct horse battery staple')
-    const blob = await encryptBlob(dek, ID_A, bytes('<svg onload=alert(1)>'), 'image/svg+xml')
-    expect((await decryptBlob(dek, ID_A, blob)).type).toBe('application/octet-stream')
-  }, 30_000)
-})
-
 describe('file attachments', () => {
-  it('hides the name, type and content of a file and gives them back', async () => {
-    const { dek } = await createVault('passphrase')
-    const blob = await encryptBlob(dek, ID_A, bytes('%PDF-secret'), 'application/pdf', 'tax report.pdf')
-    for (const hidden of ['tax report', 'application/pdf', 'secret']) expect(text(blob)).not.toContain(hidden)
-    const back = await decryptBlob(dek, ID_A, blob)
-    expect(text(back.bytes)).toBe('%PDF-secret')
-    expect(back.file).toEqual({ name: 'tax report.pdf', type: 'application/pdf' })
-    await expect(decryptBlob(dek, ID_B, blob)).rejects.toThrow()
-  })
-
-  it('never reports a file as something to display, whatever it claims to be', async () => {
-    const { dek } = await createVault('passphrase')
-    for (const type of ['image/png', 'text/html']) {
-      const back = await decryptBlob(dek, ID_A, await encryptBlob(dek, ID_A, bytes('<script>'), type, 'x.html'))
-      expect(back.type).toBe('application/octet-stream')
-    }
-  })
-
-  it('still reads images, which carry no name', async () => {
-    const { dek } = await createVault('passphrase')
-    const back = await decryptBlob(dek, ID_A, await encryptBlob(dek, ID_A, bytes('PNG'), 'image/png'))
-    expect(back).toMatchObject({ type: 'image/png' })
-    expect(back.file).toBeUndefined()
-    expect(text(back.bytes)).toBe('PNG')
-  })
-
-  it('refuses a file whose header runs past its end', async () => {
-    const { dek } = await createVault('passphrase')
-    const iv = new Uint8Array(12)
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: bytes(`blob:${ID_A}`) }, dek, new Uint8Array([0, 0xff, 0xff, 1]))
-    await expect(decryptBlob(dek, ID_A, new Uint8Array([...iv, ...new Uint8Array(ct)]))).rejects.toThrow()
-  })
-
   it('saves and exports under names that cannot leave their folder', () => {
-    const file = (name: string) => ({ bytes: bytes(''), type: 'application/octet-stream', file: { name, type: '' } })
+    const file = (name: string) => ({ bytes: bytes(''), type: 'application/octet-stream', file: { name } })
     const saved = attachmentDownloadName(file('../../.ssh/evil key.pdf'))
     expect(saved).not.toMatch(/[\\/]|^\./)
     expect(saved.endsWith('evil key.pdf')).toBe(true)
@@ -145,14 +82,16 @@ describe('attachment links', () => {
 
 describe('attachment routes', () => {
   /** Just enough of an R2 bucket for the routes. */
+  type Stored = { body: ArrayBuffer; contentType?: string; customMetadata?: Record<string, string> }
   const bucket = () => {
-    const objects = new Map<string, ArrayBuffer>()
+    const objects = new Map<string, Stored>()
     return {
       objects,
-      put: async (key: string, value: ArrayBuffer) => void objects.set(key, value),
+      put: async (key: string, body: ArrayBuffer, opts?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }) =>
+        void objects.set(key, { body, contentType: opts?.httpMetadata?.contentType, customMetadata: opts?.customMetadata }),
       get: async (key: string) => {
-        const value = objects.get(key)
-        return value ? { body: value, size: value.byteLength } : null
+        const o = objects.get(key)
+        return o ? { body: o.body, size: o.body.byteLength, httpMetadata: { contentType: o.contentType }, customMetadata: o.customMetadata } : null
       },
       delete: async (key: string) => void objects.delete(key),
     }
@@ -162,21 +101,25 @@ describe('attachment routes', () => {
   const DB = { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) }
   const env = (user: string, store?: ReturnType<typeof bucket>) =>
     ({ ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '', DEV_USER_EMAIL: user, ATTACHMENTS: store, DB }) as never
-  const call = (e: never, method: string, id: string, body?: Uint8Array<ArrayBuffer>) =>
-    worker.fetch(new Request(`http://localhost/api/blobs/${id}`, { method, body }) as never, e, {} as never)
+  const call = (e: never, method: string, id: string, body?: Uint8Array<ArrayBuffer>, type = 'image/png', headers: Record<string, string> = {}) =>
+    worker.fetch(new Request(`http://localhost/api/blobs/${id}`, { method, body, headers: body ? { 'Content-Type': type, ...headers } : headers }) as never, e, {} as never)
 
-  it('stores, returns and deletes a blob for its owner only', async () => {
+  it('stores the uploaded bytes as they are and serves them back as an image, to their owner only', async () => {
     const store = bucket()
     const me = env('me@example.com', store)
-    const put = await call(me, 'PUT', ID_A, bytes('ciphertext'))
+    const put = await call(me, 'PUT', ID_A, bytes('PNGDATA'))
     expect(put.status).toBe(201)
     expect([...store.objects.keys()]).toEqual([`me@example.com/${ID_A}`])
+    expect(text(new Uint8Array(store.objects.get(`me@example.com/${ID_A}`)!.body))).toBe('PNGDATA')
 
     const got = await call(me, 'GET', ID_A)
     expect(got.status).toBe(200)
     expect(got.headers.get('Cache-Control')).toBe('private, max-age=31536000, immutable')
-    expect(got.headers.get('Content-Type')).toBe('application/octet-stream')
-    expect(text(new Uint8Array(await got.arrayBuffer()))).toBe('ciphertext')
+    expect(got.headers.get('Content-Type')).toBe('image/png')
+    expect(got.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    expect(got.headers.get('Content-Security-Policy')).toContain("default-src 'none'")
+    expect(got.headers.get('Content-Disposition')).toBeNull()
+    expect(text(new Uint8Array(await got.arrayBuffer()))).toBe('PNGDATA')
 
     expect((await call(env('other@example.com', store), 'GET', ID_A)).status).toBe(404)
     expect((await call(env('other@example.com', store), 'DELETE', ID_A)).status).toBe(204)
@@ -186,11 +129,49 @@ describe('attachment routes', () => {
     expect((await call(me, 'GET', ID_A)).status).toBe(404)
   })
 
+  it('keeps the name and declared type of a file on the side and only ever serves it as a download', async () => {
+    const store = bucket()
+    const me = env('me@example.com', store)
+    const name = encodeURIComponent('tax report ✓.pdf')
+    expect((await call(me, 'PUT', ID_A, bytes('%PDF-1.7'), 'application/pdf', { 'X-File-Name': name })).status).toBe(201)
+    const kept = store.objects.get(`me@example.com/${ID_A}`)!
+    expect(kept.contentType).toBe('application/octet-stream')
+    expect(kept.customMetadata).toEqual({ type: 'application/pdf', name: 'tax report ✓.pdf' })
+
+    const got = await call(me, 'GET', ID_A)
+    expect(got.headers.get('Content-Type')).toBe('application/octet-stream')
+    expect(got.headers.get('Content-Disposition')).toBe(`attachment; filename*=UTF-8''${name}`)
+    expect(got.headers.get('X-File-Name')).toBe(name)
+    expect(got.headers.get('X-File-Type')).toBe('application/pdf')
+    expect(got.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    expect(got.headers.get('Content-Security-Policy')).toContain('sandbox')
+    expect(text(new Uint8Array(await got.arrayBuffer()))).toBe('%PDF-1.7')
+  })
+
+  it('never serves a page or script as one, however it was uploaded', async () => {
+    const store = bucket()
+    const me = env('me@example.com', store)
+    for (const type of ['image/svg+xml', 'text/html']) {
+      expect((await call(me, 'PUT', ID_A, bytes('<svg onload=alert(1)>'), type, { 'X-File-Name': 'x.html' })).status).toBe(201)
+      const got = await call(me, 'GET', ID_A)
+      expect(got.headers.get('Content-Type')).toBe('application/octet-stream')
+      expect(got.headers.get('Content-Disposition')).toContain('attachment')
+    }
+    expect((await call(me, 'PUT', ID_B, bytes('x'), 'image/webp; charset=binary')).status).toBe(201)
+    expect((await call(me, 'GET', ID_B)).headers.get('Content-Type')).toBe('image/webp')
+
+    // An object that somehow carries another type is still not served as one.
+    store.objects.set(`me@example.com/${ID_A}`, { body: bytes('<html>').buffer as ArrayBuffer, contentType: 'text/html' })
+    expect((await call(me, 'GET', ID_A)).headers.get('Content-Type')).toBe('application/octet-stream')
+  })
+
   it('rejects bad ids, empty and oversized bodies', async () => {
     const me = env('me@example.com', bucket())
     expect((await call(me, 'PUT', 'not-an-id', bytes('x'))).status).toBe(400)
-    expect((await call(me, 'PUT', ID_A)).status).toBe(400)
-    expect((await call(me, 'PUT', ID_A, new Uint8Array(MAX_ATTACHMENT_BYTES + 8192))).status).toBe(413)
+    expect((await call(me, 'PUT', ID_A)).status).toBe(400) // no body
+    expect((await call(me, 'PUT', ID_A, new Uint8Array(0))).status).toBe(400)
+    expect((await call(me, 'PUT', ID_A, new Uint8Array(MAX_ATTACHMENT_BYTES + 1))).status).toBe(413)
+    expect((await call(me, 'PUT', ID_A, new Uint8Array(MAX_ATTACHMENT_BYTES))).status).toBe(201)
   })
 
   it('answers 501 when the deployment has no bucket, and stays locked without a session', async () => {
@@ -203,26 +184,50 @@ describe('attachment routes', () => {
 describe('why an image did not load', () => {
   const online = (v: boolean) => () => v
   const failing = (err: unknown, on = true) => ({ getBlob: () => Promise.reject(err), online: online(on) })
+  const cache = () => {
+    const kept = new Map<string, { bytes: Uint8Array<ArrayBuffer>; type: string }>()
+    return {
+      kept,
+      get: async (id: string) => kept.get(id) ?? null,
+      put: async (id: string, data: { bytes: Uint8Array<ArrayBuffer>; type: string }) => void kept.set(id, data),
+      delete: async (ids: string[]) => ids.forEach((id) => kept.delete(id)),
+    }
+  }
 
   it('tells deleted, storage off, server errors and offline apart', async () => {
-    const { dek } = await createVault('passphrase')
-    await expect(loadImage(dek, ID_A, failing(new ApiError(404, { error: 'not_found' })))).rejects.toMatchObject({ reason: 'deleted' })
-    await expect(loadImage(dek, ID_A, failing(new ApiError(501, { error: 'attachments_disabled' })))).rejects.toMatchObject({ reason: 'disabled' })
-    await expect(loadImage(dek, ID_A, failing(new ApiError(500, null)))).rejects.toMatchObject({ reason: 'network' })
-    await expect(loadImage(dek, ID_A, failing(new TypeError('Failed to fetch'), false))).rejects.toMatchObject({ reason: 'offline' })
-    await expect(loadImage(dek, ID_A, failing(new TypeError('Failed to fetch'), true))).rejects.toMatchObject({ reason: 'network' })
-  }, 30_000)
+    const none = cache()
+    await expect(loadImage(ID_A, { ...failing(new ApiError(404, { error: 'not_found' })), cache: none })).rejects.toMatchObject({ reason: 'deleted' })
+    await expect(loadImage(ID_A, { ...failing(new ApiError(501, { error: 'attachments_disabled' })), cache: none })).rejects.toMatchObject({ reason: 'disabled' })
+    await expect(loadImage(ID_A, { ...failing(new ApiError(500, null)), cache: none })).rejects.toMatchObject({ reason: 'network' })
+    await expect(loadImage(ID_A, { ...failing(new TypeError('Failed to fetch'), false), cache: none })).rejects.toMatchObject({ reason: 'offline' })
+    await expect(loadImage(ID_A, { ...failing(new TypeError('Failed to fetch'), true), cache: none })).rejects.toMatchObject({ reason: 'network' })
+  })
 
-  it('reports a blob it cannot read or show as undecryptable, and loads a good image', async () => {
-    const { dek } = await createVault('passphrase')
-    const other = (await createVault('another passphrase entirely')).dek
-    const serve = (blob: Uint8Array) => ({ getBlob: () => Promise.resolve(blob), online: online(true) })
-    await expect(loadImage(dek, ID_A, serve(await encryptBlob(other, ID_A, bytes('x'), 'image/png')))).rejects.toMatchObject({ reason: 'undecryptable' })
-    await expect(loadImage(dek, ID_A, serve(await encryptBlob(dek, ID_A, bytes('x'), 'application/pdf', 'a.pdf')))).rejects.toMatchObject({
-      reason: 'undecryptable',
-    })
-    expect((await loadImage(dek, ID_A, serve(await encryptBlob(dek, ID_A, bytes('PNG'), 'image/png')))).type).toBe('image/png')
-  }, 60_000)
+  it('reports something that is not a displayable image as invalid, never keeps it, and loads a good image', async () => {
+    const kept = cache()
+    const serve = (blob: { bytes: Uint8Array<ArrayBuffer>; type: string; file?: { name: string } }) => ({ getBlob: () => Promise.resolve(blob), online: online(true), cache: kept })
+    await expect(loadImage(ID_A, serve({ bytes: bytes('x'), type: 'application/pdf', file: { name: 'a.pdf' } }))).rejects.toMatchObject({ reason: 'invalid' })
+    await expect(loadImage(ID_A, serve({ bytes: bytes('<svg>'), type: 'image/svg+xml' }))).rejects.toMatchObject({ reason: 'invalid' })
+    expect(kept.kept.size).toBe(0)
+    expect((await loadImage(ID_A, serve({ bytes: bytes('PNG'), type: 'image/png' }))).type).toBe('image/png')
+    expect(kept.kept.get(ID_A)).toMatchObject({ type: 'image/png' })
+  })
+
+  it('serves an image seen once from the device, also offline, and replaces a damaged copy', async () => {
+    const kept = cache()
+    let requests = 0
+    const fetched = () => ({ getBlob: async () => (requests++, { bytes: bytes('PNG-1'), type: 'image/png' }), online: online(true), cache: kept })
+    const offline = { getBlob: () => Promise.reject(new TypeError('Failed to fetch')), online: online(false), cache: kept }
+    await expect(loadImage(ID_A, offline)).rejects.toMatchObject({ reason: 'offline' })
+    expect(text((await loadImage(ID_A, fetched())).bytes)).toBe('PNG-1')
+    expect(text((await loadImage(ID_A, fetched())).bytes)).toBe('PNG-1')
+    expect(requests).toBe(1)
+    expect(text((await loadImage(ID_A, offline)).bytes)).toBe('PNG-1')
+
+    kept.kept.set(ID_A, { bytes: bytes('junk'), type: 'text/html' }) // a damaged copy
+    expect(text((await loadImage(ID_A, fetched())).bytes)).toBe('PNG-1')
+    expect(requests).toBe(2)
+  })
 })
 
 describe('attachment links with a size fragment', () => {
@@ -268,17 +273,20 @@ describe('attachment links with a size fragment', () => {
 describe('thumbnails', () => {
   /** A server and a device cache that only remember what they were given. */
   const world = () => {
-    const server = new Map<string, Uint8Array>()
+    const server = new Map<string, Blob>()
     const device = new Map<string, string>()
+    const names = new Map<string, string | undefined>()
     return {
       server,
+      names,
       device,
       failPut: (_id: string) => false,
-      deps(info: { size?: { w: number; h: number }; thumb?: { bytes: Uint8Array; type: string } } | Error) {
+      deps(info: { size?: { w: number; h: number }; thumb?: { bytes: Uint8Array<ArrayBuffer>; type: string } } | Error) {
         return {
-          putBlob: async (id: string, data: Uint8Array) => {
+          putBlob: async (id: string, data: Blob, opts?: { fileName?: string }) => {
             if (this.failPut(id)) throw new ApiError(500, null)
             server.set(id, data)
+            names.set(id, opts?.fileName)
           },
           deleteBlob: async (id: string) => void server.delete(id),
           inspect: async () => {
@@ -286,7 +294,7 @@ describe('thumbnails', () => {
             return info
           },
           cache: {
-            put: async (id: string, _data: Uint8Array, kind: string) => void device.set(id, kind),
+            put: async (id: string, _data: { bytes: Uint8Array<ArrayBuffer>; type: string }, kind: string) => void device.set(id, kind),
             delete: async (ids: string[]) => ids.forEach((id) => device.delete(id)),
           },
         }
@@ -297,33 +305,32 @@ describe('thumbnails', () => {
   const srcOf = (markdown: string) => /\]\((.*)\)$/.exec(markdown)![1]
   const settle = () => new Promise((r) => setTimeout(r, 0))
 
-  it('stores the image and its thumbnail as two encrypted blobs and names the thumbnail in the link', async () => {
-    const { dek } = await createVault('passphrase')
+  it('stores the image and its thumbnail as two blobs and names the thumbnail in the link', async () => {
     const w = world()
-    const src = srcOf(await uploadAttachment(dek, photo(), undefined, w.deps({ size: { w: 800, h: 600 }, thumb: { bytes: bytes('SMALL'), type: 'image/webp' } })))
+    const src = srcOf(await uploadAttachment(photo(), undefined, w.deps({ size: { w: 800, h: 600 }, thumb: { bytes: bytes('SMALL'), type: 'image/webp' } })))
     const id = attachmentIdOf(src)!
     const thumb = attachmentThumbId(src)!
     expect(thumb).not.toBe(id)
     expect([...w.server.keys()].sort()).toEqual([id, thumb].sort())
     expect(attachmentSize(src)).toEqual({ w: 800, h: 600 })
-    expect(text((await decryptBlob(dek, id, w.server.get(id)!)).bytes)).toBe('FULL-IMAGE')
-    const small = await decryptBlob(dek, thumb, w.server.get(thumb)!)
+    expect(await w.server.get(id)!.text()).toBe('FULL-IMAGE')
+    expect(w.server.get(id)!.type).toBe('image/png')
+    const small = w.server.get(thumb)!
     expect(small.type).toBe('image/webp')
-    expect(text(small.bytes)).toBe('SMALL')
-    expect(text(w.server.get(thumb)!)).not.toContain('SMALL')
+    expect(await small.text()).toBe('SMALL')
+    expect(w.names.get(id)).toBeUndefined() // an image keeps no name on the server
     // Both are on the device from now on, the thumbnail as one that is always kept.
     expect(w.device.get(id)).toBe('full')
     expect(w.device.get(thumb)).toBe('thumb')
-  }, 30_000)
+  })
 
   it('still gives a working link when the thumbnail cannot be made or stored', async () => {
-    const { dek } = await createVault('passphrase')
     const cases = [world(), world(), world()]
     cases[2].failPut = (id) => cases[2].server.size > 0 && !cases[2].server.has(id) // the second blob fails
     const links = [
-      await uploadAttachment(dek, photo(), undefined, cases[0].deps(new Error('no canvas'))),
-      await uploadAttachment(dek, photo(), undefined, cases[1].deps({ size: { w: 100, h: 50 } })),
-      await uploadAttachment(dek, photo(), undefined, cases[2].deps({ size: { w: 800, h: 600 }, thumb: { bytes: bytes('SMALL'), type: 'image/webp' } })),
+      await uploadAttachment(photo(), undefined, cases[0].deps(new Error('no canvas'))),
+      await uploadAttachment(photo(), undefined, cases[1].deps({ size: { w: 100, h: 50 } })),
+      await uploadAttachment(photo(), undefined, cases[2].deps({ size: { w: 800, h: 600 }, thumb: { bytes: bytes('SMALL'), type: 'image/webp' } })),
     ]
     for (const [i, link] of links.entries()) {
       const src = srcOf(link)
@@ -332,10 +339,26 @@ describe('thumbnails', () => {
       expect([...cases[i].server.keys()]).toEqual([id])
       expect(gridSource(src)).toEqual({ id, kind: 'full', full: id })
     }
-  }, 30_000)
+  })
+
+  it('uploads any other file with its name and makes a download link, with no thumbnail', async () => {
+    const w = world()
+    const pdf = new File([bytes('%PDF')], 'tax [report].pdf', { type: 'application/pdf' })
+    const link = await uploadAttachment(pdf, undefined, w.deps({}))
+    expect(link).toMatch(/^\[tax  report \.pdf \(4 B\)\]\(\/api\/blobs\/[0-9a-f-]{36}\)$/)
+    expect([...w.server.keys()]).toEqual([attachmentIdOf(srcOf(link))])
+    expect(w.names.get([...w.server.keys()][0])).toBe('tax [report].pdf')
+    expect(w.device.size).toBe(0) // only images are kept on the device
+  })
+
+  it('refuses a file over the size limit before sending anything', async () => {
+    const w = world()
+    const big = new File([new Uint8Array(MAX_ATTACHMENT_BYTES + 1)], 'big.bin')
+    await expect(uploadAttachment(big, undefined, w.deps({}))).rejects.toMatchObject({ reason: 'size' })
+    expect(w.server.size).toBe(0)
+  })
 
   it('uses the full image for a link without a thumbnail, or whose thumbnail is gone', async () => {
-    const { dek } = await createVault('passphrase')
     const plain = `/api/blobs/${ID_A}`
     expect(gridSource(plain)).toEqual({ id: ID_A, kind: 'full', full: ID_A })
     expect(gridSource(`${plain}#w=8&h=6`)).toEqual({ id: ID_A, kind: 'full', full: ID_A })
@@ -346,19 +369,19 @@ describe('thumbnails', () => {
     expect(attachmentUrl(ID_A, undefined, ID_B)).toBe(`${plain}#t=${ID_B}`)
 
     const stored = new Map([
-      [ID_A, await encryptBlob(dek, ID_A, bytes('FULL'), 'image/png')],
-      [ID_B, await encryptBlob(dek, ID_B, bytes('SMALL'), 'image/webp')],
+      [ID_A, { bytes: bytes('FULL'), type: 'image/png' }],
+      [ID_B, { bytes: bytes('SMALL'), type: 'image/webp' }],
     ])
     const deps = {
       getBlob: async (id: string) => stored.get(id) ?? Promise.reject(new ApiError(404, null)),
       online: () => true,
       cache: { get: async () => null, put: async () => {}, delete: async () => {} },
     }
-    expect(text((await loadGridImage(dek, `${plain}#t=${ID_B}`, deps)).bytes)).toBe('SMALL')
-    expect(text((await loadGridImage(dek, plain, deps)).bytes)).toBe('FULL')
+    expect(text((await loadGridImage(`${plain}#t=${ID_B}`, deps)).bytes)).toBe('SMALL')
+    expect(text((await loadGridImage(plain, deps)).bytes)).toBe('FULL')
     stored.delete(ID_B)
-    expect(text((await loadGridImage(dek, `${plain}#t=${ID_B}`, deps)).bytes)).toBe('FULL')
-  }, 30_000)
+    expect(text((await loadGridImage(`${plain}#t=${ID_B}`, deps)).bytes)).toBe('FULL')
+  })
 
   it('deletes the image and its thumbnail with the last note that uses the image, not before', async () => {
     const w = world()

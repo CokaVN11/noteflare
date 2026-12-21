@@ -1,7 +1,6 @@
 /**
- * On-device cache of attachment blobs, in its own IndexedDB database. It holds exactly
- * what the server holds: ciphertext. Nothing decrypted is ever written here, so the
- * cache stays unreadable without the passphrase and survives locking.
+ * On-device cache of attachment images, in its own IndexedDB database. It holds the
+ * images exactly as the server serves them and is emptied on sign-out.
  *
  * Thumbnails are small and always kept. Full images share a size cap; past it the least
  * recently used ones go first. An image seen once therefore shows offline and is not
@@ -12,6 +11,12 @@
 import { deleteDB, openDB, type DBSchema, type IDBPDatabase } from 'idb'
 
 export type BlobKind = 'thumb' | 'full'
+
+/** An image as the server serves it. */
+export interface CachedImage {
+  bytes: Uint8Array<ArrayBuffer>
+  type: string
+}
 
 /** Total size of full images kept on the device. */
 export const MAX_CACHED_FULL_BYTES = 200 * 1024 * 1024
@@ -25,17 +30,17 @@ interface Entry {
 }
 
 interface Schema extends DBSchema {
-  /** Ciphertext, by blob id. */
-  data: { key: string; value: Uint8Array }
-  /** Size and last use of each blob, kept apart so eviction never reads the ciphertext. */
+  /** The image, by blob id. */
+  data: { key: string; value: CachedImage }
+  /** Size and last use of each blob, kept apart so eviction never reads the image. */
   entries: { key: string; value: Entry }
 }
 
 export interface BlobCache {
-  /** The cached ciphertext, marked as just used; null when it isn't on this device. */
-  get(id: string): Promise<Uint8Array | null>
-  /** Keep a blob's ciphertext. A full image larger than the cap is not kept. */
-  put(id: string, data: Uint8Array, kind: BlobKind): Promise<void>
+  /** The cached image, marked as just used; null when it isn't on this device. */
+  get(id: string): Promise<CachedImage | null>
+  /** Keep an image. A full image larger than the cap is not kept. */
+  put(id: string, data: CachedImage, kind: BlobKind): Promise<void>
   delete(ids: string[]): Promise<void>
   clear(): Promise<void>
   /** Empty the cache, close it and delete the database. Later calls are no-ops. */
@@ -91,12 +96,12 @@ export function createBlobCache(name = 'noteflare-blobs', opts: { maxFullBytes?:
       }),
     put: (id, data, kind) =>
       run(undefined, async (d) => {
-        if (kind === 'full' && data.byteLength > maxFullBytes) return
+        if (kind === 'full' && data.bytes.byteLength > maxFullBytes) return
         const tx = d.transaction(['data', 'entries'], 'readwrite')
         const entries = tx.objectStore('entries')
         const known = await entries.get(id)
         // A blob once known as a thumbnail stays one: thumbnails are never evicted.
-        const entry: Entry = { id, kind: known?.kind === 'thumb' ? 'thumb' : kind, size: data.byteLength, used: tick() }
+        const entry: Entry = { id, kind: known?.kind === 'thumb' ? 'thumb' : kind, size: data.bytes.byteLength, used: tick() }
         await tx.objectStore('data').put(data, id)
         await entries.put(entry)
         if (entry.kind === 'full') {
@@ -137,4 +142,4 @@ export function createBlobCache(name = 'noteflare-blobs', opts: { maxFullBytes?:
 }
 
 /** The app-wide cache. */
-export const blobCache = createBlobCache(import.meta.env.VITE_DEMO === '1' ? 'noteflare-demo-blobs' : 'noteflare-blobs')
+export const blobCache = createBlobCache('noteflare-blobs')

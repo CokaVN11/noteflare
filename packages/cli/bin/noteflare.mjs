@@ -4,17 +4,15 @@
  *
  *   NOTEFLARE_URL=https://notes.example.com NOTEFLARE_TOKEN=nf_… noteflare ls
  *
- * Notes are decrypted on this machine with your passphrase (NOTEFLARE_PASSPHRASE,
- * or you're asked for it). Run `noteflare help` for commands.
+ * Run `noteflare help` for commands.
  */
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { createRequire } from 'node:module'
-import { NoteFlareClient, NoteFlareError, WrongSecretError, noteDates } from '../../client/dist/index.js'
+import { NoteFlareClient, NoteFlareError, noteDates } from '../../client/dist/index.js'
 import { noteFolder, safeName } from '../lib/paths.mjs'
 
-const HELP = `noteflare — end-to-end encrypted notes from the terminal
+const HELP = `noteflare — your NoteFlare notes from the terminal
 
 Usage
   noteflare ls [--all] [--label <name>] [--json]   List notes (pinned first)
@@ -22,6 +20,9 @@ Usage
   noteflare add <title> [text…] [--label a,b] [--pin]
                                                    Create a note; text from args or stdin
   noteflare append <note> <text…>                  Add lines to the end of a note
+  noteflare search <query…> [--limit <n>]          Find notes by meaning (Vietnamese and English), best first
+  noteflare reindex                                Make every note searchable by meaning (needs a write token)
+  noteflare post <url> [--text <caption>]          Save an Instagram, Facebook, TikTok or Threads post
   noteflare trash <note>                           Move a note to the trash
   noteflare export <dir>                           Write every note to <dir> as Markdown
   noteflare whoami                                 Show the account and token access
@@ -32,7 +33,6 @@ Usage
 Environment
   NOTEFLARE_URL          Your NoteFlare address, e.g. https://notes.example.com
   NOTEFLARE_TOKEN        API token from Account → Integrations
-  NOTEFLARE_PASSPHRASE   Optional; you're prompted when it isn't set
   NOTEFLARE_ACCESS_CLIENT_ID / NOTEFLARE_ACCESS_CLIENT_SECRET
                          Optional Cloudflare Access service token, if /api/v1 uses Service Auth`
 
@@ -56,6 +56,10 @@ function parseCli(argv) {
     if (booleans.has(a)) flags[a === '-h' ? 'help' : a.slice(2)] = true
     else if (a === '--label') flags.label = argv[++i]
     else if (a.startsWith('--label=')) flags.label = a.slice('--label='.length)
+    else if (a === '--limit') flags.limit = argv[++i]
+    else if (a.startsWith('--limit=')) flags.limit = a.slice('--limit='.length)
+    else if (a === '--text') flags.text = argv[++i]
+    else if (a.startsWith('--text=')) flags.text = a.slice('--text='.length)
     else positionals.push(a)
   }
   return { flags, positionals }
@@ -81,17 +85,12 @@ async function main() {
   }
 
   if (command === 'mcp') {
-    const passphrase = process.env.NOTEFLARE_PASSPHRASE
-    if (!passphrase) fail('Set NOTEFLARE_PASSPHRASE: the MCP server reads stdin for the protocol.')
     const me = await nf.me()
-    await nf.unlock(passphrase)
     const { createTools, createServer, serveStdio } = await import('../lib/mcp.mjs')
     const { version } = createRequire(import.meta.url)('../package.json')
     const server = createServer(createTools(nf, { canWrite: me.scope === 'write' }), { name: 'noteflare', version })
     return serveStdio(server)
   }
-
-  await nf.unlock(process.env.NOTEFLARE_PASSPHRASE ?? (await askHidden('Passphrase: ')))
 
   switch (command) {
     case 'ls': {
@@ -122,6 +121,32 @@ async function main() {
       if (!ref || !text) fail('Usage: noteflare append <note> <text…>')
       const n = await nf.append((await find(nf, ref)).id, text)
       return console.log(`Updated "${n.title || n.id.slice(0, 8)}"`)
+    }
+    case 'search': {
+      const query = args.join(' ').trim()
+      if (!query) fail('Usage: noteflare search <query…> [--limit <n>]')
+      const { results, available } = await nf.search(query, { limit: flags.limit ? Number(flags.limit) : undefined })
+      if (!available) fail('Search by meaning is not available on this server (no Workers AI binding, or it is down right now).')
+      const byId = new Map((await nf.list({ archived: true })).map((n) => [n.id, n]))
+      for (const { id, score } of results) {
+        const n = byId.get(id)
+        if (n) console.log(`${id.slice(0, 8)} ${score.toFixed(2)}  ${n.title || firstLine(n.body) || '(empty)'}`)
+      }
+      if (!results.length) console.log('No notes match.')
+      return
+    }
+    case 'reindex': {
+      for (;;) {
+        const r = await nf.reindexSearch()
+        if (!r.available) fail('Search by meaning is not available on this server (no Workers AI binding, or it is down right now).')
+        console.log(`Indexed ${r.indexed}, ${r.remaining} left`)
+        if (!r.indexed || !r.remaining) return
+      }
+    }
+    case 'post': {
+      if (!args[0]) fail('Usage: noteflare post <url> [--text <caption>]')
+      const n = await nf.savePost(args[0], flags.text)
+      return console.log(`${n.created ? 'Saved' : 'Already saved'} ${n.id.slice(0, 8)} "${n.title}" in ${n.labels.join(' / ')}`)
     }
     case 'trash': {
       const n = await nf.trash((await find(nf, args.join(' '))).id)
@@ -187,28 +212,12 @@ async function readStdin() {
   return s.replace(/\s+$/, '')
 }
 
-function askHidden(prompt) {
-  if (!process.stdin.isTTY) fail('Set NOTEFLARE_PASSPHRASE when not running in a terminal.')
-  return new Promise((resolve) => {
-    const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true })
-    rl._writeToOutput = (s) => {
-      if (s.startsWith(prompt)) process.stdout.write(prompt)
-    }
-    rl.question(prompt, (answer) => {
-      rl.close()
-      process.stdout.write('\n')
-      resolve(answer)
-    })
-  })
-}
-
 function fail(message) {
   console.error(message)
   process.exit(1)
 }
 
 main().catch((err) => {
-  if (err instanceof WrongSecretError) fail("That passphrase isn't right.")
   if (err instanceof NoteFlareError) fail(err.message)
   fail(err?.stack ?? String(err))
 })

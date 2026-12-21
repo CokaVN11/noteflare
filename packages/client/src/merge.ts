@@ -3,11 +3,11 @@
  * given the version both edits started from (base), ours and theirs,
  * keep both sides' changes when they touch different parts of the note.
  *
- * Runs on decrypted content in the browser; the server never sees it.
+ * Runs in the client, on plain note content.
  */
-import type { NotePayload } from './crypto.js'
+import type { NoteContent } from './protocol.js'
 
-export interface MergeSide extends NotePayload {
+export interface MergeSide extends NoteContent {
   pinned: boolean
   archived: boolean
   trashedAt: number | null

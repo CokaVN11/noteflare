@@ -1,11 +1,11 @@
 /**
  * Offline-first note sync.
  *
- * - Notes are decrypted from the on-device cache first, so the app opens instantly
+ * - Notes are read from the on-device cache first, so the app opens instantly
  *   and works without a connection.
- * - Every edit is encrypted and written to an outbox (persisted in IndexedDB),
- *   then pushed. If the push fails because the device is offline, the session
- *   expired or the server is down, the change waits and is retried later.
+ * - Every edit is written to an outbox (persisted in IndexedDB), then pushed.
+ *   If the push fails because the device is offline, the session expired or the
+ *   server is down, the change waits and is retried later.
  * - The server's per-note `version` detects edits made on another device. When
  *   both sides changed a note, the server copy wins and the local edit is kept as
  *   a separate "conflict copy" — nothing is silently lost.
@@ -17,20 +17,18 @@ import {
   BATCH_MAX_NOTES,
   type BatchNoteItem,
   type BatchResult,
-  type EncryptedNote,
   type PutNoteBody,
 } from '../../../shared/types'
 import { ApiError } from '../api'
-import { decryptNote, encryptNote } from '../crypto'
 import { freshNotes, type ParsedNote } from '../importFiles'
-import { contentChanged, emptyNote, localRow, sameContent, toPayload, type Note, type NotePatch } from '../noteModel'
+import { contentChanged, emptyNote, sameContent, type Note, type NotePatch } from '../noteModel'
 import type { LocalStore, OutboxEntry } from './localStore'
 import { mergeNotes, type MergeSide } from './merge'
 
 export interface SyncApi {
-  listNotes(since: number): Promise<EncryptedNote[]>
+  listNotes(since: number): Promise<Note[]>
   noteIndex(): Promise<{ id: string; version: number }[]>
-  putNote(id: string, body: PutNoteBody): Promise<EncryptedNote>
+  putNote(id: string, body: PutNoteBody): Promise<Note>
   deleteNote(id: string): Promise<void>
   createNotes(notes: BatchNoteItem[]): Promise<BatchResult>
 }
@@ -50,8 +48,6 @@ export interface SyncStatus {
   serverError: boolean
   /** The on-device cache can't be opened or written: edits live only in this tab until they are synced. */
   storageFailed: boolean
-  /** Notes stored here or on the server that this device can't decrypt. They are kept, never deleted. */
-  unreadable: number
 }
 
 export interface Snapshot {
@@ -104,17 +100,14 @@ export class NoteSync {
       lastSyncedAt: null,
       serverError: false,
       storageFailed: false,
-      unreadable: 0,
     },
   }
   private listeners = new Set<() => void>()
   private outbox = new Map<string, OutboxEntry>()
   private dirty = new Set<string>()
   private timers = new Map<string, ReturnType<typeof setTimeout>>()
-  /** Latest enqueue per note; older encryptions that finish late are discarded. */
-  private tickets = new Map<string, number>()
   /** Last server-confirmed copy of each note: the base for three-way merges. */
-  private synced = new Map<string, EncryptedNote>()
+  private synced = new Map<string, Note>()
   private seq = 0
   private lastSync = 0
   private flushing: Promise<void> | null = null
@@ -127,11 +120,8 @@ export class NoteSync {
   private pullFailures = 0
   /** Automatic retries wait until this time (device clock) after a server error. */
   private retryAt = 0
-  /** Notes this device can't decrypt, with their version (0 = never reached the server). */
-  private unreadable = new Map<string, number>()
 
   constructor(
-    private readonly dek: CryptoKey,
     private readonly api: SyncApi,
     private readonly store: LocalStore,
     private readonly hooks: SyncHooks,
@@ -230,17 +220,10 @@ export class NoteSync {
       const entry = this.outbox.get(row.id)
       if (entry?.kind === 'delete') continue
       if (!entry) this.synced.set(row.id, row) // no local edits: the cached row is the server copy
-      const n = await this.decryptRow(row)
-      if (!n) {
-        this.unreadable.set(row.id, row.version) // stays in the cache, counted for the user
-        continue
-      }
       // A queued push carries the version it builds on (it may have been rebased).
-      if (entry?.kind === 'put') n.version = entry.body.baseVersion
-      notes.set(n.id, n)
+      notes.set(row.id, entry?.kind === 'put' ? { ...row, version: entry.body.baseVersion } : row)
     }
     this.emit({ notes, loading: notes.size === 0 })
-    this.setStatus({ unreadable: this.unreadable.size })
     this.refreshPending()
   }
 
@@ -309,24 +292,18 @@ export class NoteSync {
     ])
 
     const newer = rows.filter((r) => !isBusy(r.id) && (this.snap.notes.get(r.id)?.version ?? 0) < r.version)
-    const tried = await Promise.all(newer.map(async (r) => ({ r, n: await this.decryptRow(r) })))
-    const decoded = tried.filter((d): d is { r: EncryptedNote; n: Note } => !!d.n)
-    // Can't be read here and there is no older readable copy to keep showing: cached as it is and counted.
-    const unreadable = tried.filter((d) => !d.n && !this.snap.notes.has(d.r.id)).map((d) => d.r)
 
     // Deleted forever on another device, or purged from the trash by the server.
     let removed: string[] = []
     if (index) {
       const live = new Set(index.map((x) => x.id))
       removed = [...removable].filter((id) => !live.has(id) && !isBusy(id))
-      // An unreadable note leaves this device only when it is gone from the server too.
-      for (const [id, version] of this.unreadable) if (version > 0 && !live.has(id)) removed.push(id)
     }
 
-    if (decoded.length || removed.length) {
+    if (newer.length || removed.length) {
       this.setNotes((m) => {
         const next = new Map(m)
-        for (const { n } of decoded) {
+        for (const n of newer) {
           if (isBusy(n.id)) continue
           const cur = next.get(n.id)
           if (!cur || cur.version < n.version) next.set(n.id, n)
@@ -335,16 +312,9 @@ export class NoteSync {
         return next
       })
     }
-    for (const { r } of decoded) if (!isBusy(r.id)) this.synced.set(r.id, r)
+    for (const r of newer) if (!isBusy(r.id)) this.synced.set(r.id, r)
     for (const id of removed) this.synced.delete(id)
-    for (const { r } of decoded) this.unreadable.delete(r.id)
-    for (const id of removed) this.unreadable.delete(id)
-    for (const r of unreadable) this.unreadable.set(r.id, r.version)
-    this.setStatus({ unreadable: this.unreadable.size })
-    await Promise.all([
-      this.persist(this.store.putNotes([...decoded.map((d) => d.r), ...unreadable])),
-      this.store.deleteNotes(removed),
-    ])
+    await Promise.all([this.persist(this.store.putNotes(newer)), this.store.deleteNotes(removed)])
 
     if (rows.length) {
       // Advance only from pulled rows. Advancing from our own pushes could skip
@@ -428,58 +398,30 @@ export class NoteSync {
     clearTimeout(this.timers.get(id))
     this.timers.delete(id)
     this.dirty.delete(id)
-    this.tickets.set(id, (this.tickets.get(id) ?? 0) + 1)
   }
 
   private async enqueue(id: string) {
     clearTimeout(this.timers.get(id))
     this.timers.delete(id)
-    const ticket = (this.tickets.get(id) ?? 0) + 1
-    this.tickets.set(id, ticket)
 
-    const snapshot = this.snap.notes.get(id)
-    if (!snapshot) {
+    const note = this.snap.notes.get(id)
+    if (!note) {
       this.dirty.delete(id)
       this.refreshPending()
       return
     }
-    const { ciphertext, iv } = await encryptNote(this.dek, id, toPayload(snapshot))
-    if (this.tickets.get(id) !== ticket) return // a newer enqueue (or a delete) superseded this one
-
-    // Read the version only now, right before queuing: a push that finished
-    // during encryption is then already reflected. The other ordering is
-    // handled by rebasing in onPushed.
-    const latest = this.snap.notes.get(id)
-    if (!latest) return
     if (!this.timers.has(id)) this.dirty.delete(id)
 
     // Remember what this edit is based on, so a later conflict can be merged.
     const prev = this.outbox.get(id)
     const known = prev?.kind === 'put' ? prev.base : this.synced.get(id)
-    const base = known && known.version === latest.version ? known : undefined
+    const base = known && known.version === note.version ? known : undefined
 
-    const entry: OutboxEntry = {
-      id,
-      kind: 'put',
-      seq: ++this.seq,
-      base,
-      body: {
-        ciphertext,
-        iv,
-        pinned: snapshot.pinned,
-        archived: snapshot.archived,
-        trashedAt: snapshot.trashedAt,
-        position: snapshot.position,
-        baseVersion: latest.version,
-      },
-    }
+    const entry: OutboxEntry = { id, kind: 'put', seq: ++this.seq, base, body: toPutBody(note, note.version) }
     this.outbox.set(id, entry)
     this.refreshPending()
     // If the device can't store it, the entry above still lives in memory and is pushed from there.
-    await this.persist(
-      this.store.putOutbox(entry),
-      this.store.putNotes([localRow({ ...snapshot, version: latest.version }, ciphertext, iv)]),
-    )
+    await this.persist(this.store.putOutbox(entry), this.store.putNotes([note]))
     void this.flush()
   }
 
@@ -550,7 +492,7 @@ export class NoteSync {
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 409 && e.kind === 'put') {
-          await this.resolveConflict(e, (err.body as { current?: EncryptedNote } | null)?.current)
+          await this.resolveConflict(e, (err.body as { current?: Note } | null)?.current)
           this.markSynced()
           this.setFailures('push', 0)
           return true
@@ -580,7 +522,7 @@ export class NoteSync {
     }
   }
 
-  private async onPushed(sent: Extract<OutboxEntry, { kind: 'put' }>, saved: EncryptedNote) {
+  private async onPushed(sent: Extract<OutboxEntry, { kind: 'put' }>, saved: Note) {
     const cur = this.outbox.get(sent.id)
     this.synced.set(sent.id, saved)
     if (cur === sent) {
@@ -613,9 +555,8 @@ export class NoteSync {
     })
   }
 
-  private async resolveConflict(sent: Extract<OutboxEntry, { kind: 'put' }>, current?: EncryptedNote) {
+  private async resolveConflict(sent: Extract<OutboxEntry, { kind: 'put' }>, server?: Note) {
     const local = this.snap.notes.get(sent.id)
-    const server = current ? await this.decryptRow(current) : null
     if (!server) {
       // Can't read the server copy (shouldn't happen): keep ours, rebased on whatever exists.
       await this.removeEntry(sent.id)
@@ -625,11 +566,11 @@ export class NoteSync {
     // The merge or conflict copy below captures the newest local content, so all pending work for this id goes.
     this.clearLocalWork(sent.id)
     await this.removeEntry(sent.id)
-    this.synced.set(sent.id, current!)
-    await this.persist(this.store.putNotes([current!]))
+    this.synced.set(sent.id, server)
+    await this.persist(this.store.putNotes([server]))
 
     // Both devices changed the note: try a three-way merge from the version both started at.
-    const base = sent.base ? await this.decryptRow(sent.base) : null
+    const base = sent.base
     const merged = local && base ? mergeNotes(sideOf(base), sideOf(local), sideOf(server)) : null
     if (local && merged) {
       const note: Note = { ...server, ...merged }
@@ -644,15 +585,8 @@ export class NoteSync {
     // Couldn't merge (same lines changed differently): the server copy stays, ours becomes a copy.
     this.setNotes((m) => new Map(m).set(server.id, server))
     if (!local || sameContent(local, server)) return
-    const copy: Note = {
-      ...emptyNote(),
-      ...toPayload(local),
-      pinned: local.pinned,
-      archived: local.archived,
-      trashedAt: local.trashedAt,
-      position: local.position,
-      title: this.hooks.conflictTitle(local.title),
-    }
+    const { id, version, createdAt, updatedAt } = emptyNote()
+    const copy: Note = { ...local, id, version, createdAt, updatedAt, title: this.hooks.conflictTitle(local.title) }
     this.setNotes((m) => new Map(m).set(copy.id, copy))
     this.schedule(copy.id, true)
     this.hooks.onConflict()
@@ -669,7 +603,7 @@ export class NoteSync {
   // ------------------------------------------------------------ import
 
   /**
-   * Import many notes: skip duplicates, encrypt locally, show them right away,
+   * Import many notes: skip duplicates, show them right away,
    * upload in batches. Batches that can't be sent are queued for later.
    */
   importMany = async (
@@ -677,48 +611,42 @@ export class NoteSync {
     onProgress?: (done: number, total: number) => void,
     attach?: (fresh: ParsedNote[]) => Promise<ParsedNote[]>,
   ): Promise<ImportResult> => {
-    let fresh = freshNotes(parsed, [...this.snap.notes.values()].filter((n) => !n.trashedAt))
+    let fresh = freshNotes(parsed, this.snap.notes.values())
     const result: ImportResult = { created: 0, queued: 0, duplicates: parsed.length - fresh.length, failed: 0 }
     if (attach && fresh.length) fresh = await attach(fresh)
     if (!fresh.length) return result
 
-    const prepared = await Promise.all(
-      fresh.map(async (p) => {
-        const note: Note = {
-          ...emptyNote(),
-          ...(p.originalId ? { id: p.originalId } : {}),
-          title: p.title,
-          body: p.body,
-          color: p.color,
-          labels: p.labels,
-          reminder: p.reminder,
-          pinned: p.pinned && !p.archived,
-          archived: p.archived,
-          position: p.modifiedAt,
-          importedCreatedAt: p.createdAt ?? p.modifiedAt,
-          importedUpdatedAt: p.modifiedAt,
-          ...(p.extra && { extra: p.extra }),
-        }
-        const { ciphertext, iv } = await encryptNote(this.dek, note.id, toPayload(note))
-        return { note, row: localRow(note, ciphertext, iv) }
-      }),
-    )
+    const prepared: Note[] = fresh.map((p) => ({
+      ...emptyNote(),
+      ...(p.originalId ? { id: p.originalId } : {}),
+      title: p.title,
+      body: p.body,
+      color: p.color,
+      labels: p.labels,
+      reminder: p.reminder,
+      pinned: p.pinned && !p.archived,
+      archived: p.archived,
+      position: p.modifiedAt,
+      importedCreatedAt: p.createdAt ?? p.modifiedAt,
+      importedUpdatedAt: p.modifiedAt,
+      ...(p.extra && { extra: p.extra }),
+    }))
 
     // Visible and cached immediately, before any upload.
     this.setNotes((m) => {
       const next = new Map(m)
-      for (const { note } of prepared) next.set(note.id, note)
+      for (const note of prepared) next.set(note.id, note)
       return next
     })
-    await this.persist(this.store.putNotes(prepared.map((p) => p.row)))
+    await this.persist(this.store.putNotes(prepared))
 
-    const chunks = chunk(prepared, (p) => p.row.ciphertext.length + 200)
+    const chunks = chunk(prepared, (n) => JSON.stringify(toBatchItem(n)).length * 3) // UTF-16 units, at most 3 bytes each in UTF-8
     let reachable = true
     onProgress?.(0, prepared.length)
     for (const part of chunks) {
       if (reachable) {
         try {
-          const res = await this.api.createNotes(part.map(({ row }) => toBatchItem(row)))
+          const res = await this.api.createNotes(part.map(toBatchItem))
           const created = new Map(res.created.map((c) => [c.id, c]))
           this.setNotes((m) => {
             const next = new Map(m)
@@ -728,7 +656,7 @@ export class NoteSync {
             }
             return next
           })
-          const confirmed = part.filter(({ row }) => created.has(row.id)).map(({ row }) => ({ ...row, ...created.get(row.id)! }))
+          const confirmed = part.filter((n) => created.has(n.id)).map((n) => ({ ...n, ...created.get(n.id)! }))
           for (const row of confirmed) this.synced.set(row.id, row)
           await this.persist(this.store.putNotes(confirmed))
           result.created += res.created.length
@@ -742,10 +670,10 @@ export class NoteSync {
             result.failed += part.length
             this.setNotes((m) => {
               const next = new Map(m)
-              for (const { note } of part) next.delete(note.id)
+              for (const note of part) next.delete(note.id)
               return next
             })
-            await this.store.deleteNotes(part.map(({ note }) => note.id))
+            await this.store.deleteNotes(part.map((n) => n.id))
             continue
           }
           this.handleError(err)
@@ -753,9 +681,9 @@ export class NoteSync {
         }
       }
       // Offline / signed out / server down: queue each note for a later push.
-      for (const { row } of part) {
-        const entry: OutboxEntry = { id: row.id, kind: 'put', seq: ++this.seq, body: { ...toBatchItem(row), baseVersion: 0 } }
-        this.outbox.set(row.id, entry)
+      for (const note of part) {
+        const entry: OutboxEntry = { id: note.id, kind: 'put', seq: ++this.seq, body: toPutBody(note, 0) }
+        this.outbox.set(note.id, entry)
         await this.persist(this.store.putOutbox(entry))
       }
       result.queued += part.length
@@ -763,19 +691,6 @@ export class NoteSync {
     }
     this.refreshPending()
     return result
-  }
-
-  // ------------------------------------------------------------ helpers
-
-  private async decryptRow(row: EncryptedNote): Promise<Note | null> {
-    try {
-      const payload = await decryptNote(this.dek, row.id, row.ciphertext, row.iv)
-      const { ciphertext: _c, iv: _i, ...meta } = row
-      return { ...meta, ...payload }
-    } catch {
-      console.warn('Could not decrypt note', row.id)
-      return null
-    }
   }
 }
 
@@ -803,16 +718,28 @@ function without<K, V>(m: Map<K, V>, key: K) {
   return next
 }
 
-function toBatchItem(row: EncryptedNote): BatchNoteItem {
+/** What the server stores of a note, as the body of a push. Optional fields only when set. */
+function toPutBody(n: Note, baseVersion: number): PutNoteBody {
   return {
-    id: row.id,
-    ciphertext: row.ciphertext,
-    iv: row.iv,
-    pinned: row.pinned,
-    archived: row.archived,
-    trashedAt: row.trashedAt,
-    position: row.position,
+    title: n.title,
+    body: n.body,
+    color: n.color,
+    labels: n.labels,
+    ...(n.reminder !== undefined && { reminder: n.reminder }),
+    ...(n.importedCreatedAt !== undefined && { importedCreatedAt: n.importedCreatedAt }),
+    ...(n.importedUpdatedAt !== undefined && { importedUpdatedAt: n.importedUpdatedAt }),
+    ...(n.extra && Object.keys(n.extra).length > 0 && { extra: n.extra }),
+    pinned: n.pinned,
+    archived: n.archived,
+    trashedAt: n.trashedAt,
+    position: n.position,
+    baseVersion,
   }
+}
+
+function toBatchItem(n: Note): BatchNoteItem {
+  const { baseVersion: _, ...fields } = toPutBody(n, 0)
+  return { id: n.id, ...fields }
 }
 
 /** Split into batches by count and approximate request size. */

@@ -4,6 +4,29 @@ All notable changes to NoteFlare are recorded here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Added
+
+- An iPhone Notes style layout: labels become folders, and notes are listed in sections by when you last changed them (Pinned, Today, Yesterday, Previous 7 Days, Previous 30 Days, then by month and year).
+- Search by meaning. One search box still, but it now also finds notes that mean the same thing in other words, in English, Vietnamese and other languages. Your typed words match instantly and offline as before; while online, notes whose meaning matches are listed after them. It is built on Workers AI (`@cf/baai/bge-m3`): the title and body of each note are embedded after you save it and the vector is kept in D1 (migration `0008_note_embeddings.sql`). **This sends note text and search queries to Cloudflare Workers AI**; the `ai` binding in `wrangler.jsonc` turns it on, and removing it turns it off with no other change. Notes you already had become searchable as you search, or all at once with `noteflare reindex`.
+- `GET /api/v1/search?q=…&limit=…` returns `{ results: [{ id, score }], available }`, and `POST /api/v1/search/reindex` (write token) embeds the next batch of notes. Without Workers AI, or when it fails, search answers `available: false` with status 200. `@noteflare/client` has `search()` and `reindexSearch()`, and the CLI has `noteflare search <query>` and `noteflare reindex`.
+- Save social posts: `POST /api/v1/posts` turns an Instagram, Facebook, TikTok or Threads link into a note in the **Posts** folder (caption, image and a link to the original), and saving the same post again returns the existing note. `@noteflare/client` has `savePost()`, the CLI has `noteflare post <url>`, and [docs/SHORTCUT.md](docs/SHORTCUT.md) shows how to share posts from an iPhone with an iOS Shortcut.
+
+### Breaking
+
+- End-to-end encryption is gone. Notes, labels and attachments are stored as plain text, so the server and Cloudflare can read them. There is no passphrase, recovery code, lock screen, auto-lock, change-passphrase dialog or encrypted backup any more.
+- Migration `0007_plaintext_notes.sql` drops the `notes` and `vaults` tables. Encrypted notes cannot be converted, so every existing note is deleted. Export what you need as Markdown first, and empty the attachments bucket afterwards.
+- The API changed: notes carry `title`, `body`, `color` and `labels` instead of `ciphertext` and `iv`, `GET`/`PUT /vault` and `hasVault` are gone, and attachments are uploaded with their image `Content-Type` instead of as opaque bytes. `@noteflare/client` no longer has `unlock()`, `lock()` or `unlockWithRecoveryCode()`, and the CLI no longer asks for a passphrase.
+
+### Changed
+
+- The notes cache in the browser is plain text. Signing out still wipes it. An old encrypted cache is discarded on upgrade.
+- Attachments are served with their image type and a locked-down Content-Security-Policy.
+- The web app opens straight to your notes.
+
+### Fixed
+
+- Saving a post: a Facebook login wall titled "Log in to Facebook" (as well as "Log into Facebook") is no longer taken for the post's author, and a TikTok video that was removed no longer saves the TikTok logo as the post's image.
+
 ## [0.17.0] - 2026-12-19
 
 ### Added

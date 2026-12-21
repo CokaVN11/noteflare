@@ -4,40 +4,45 @@ import { getAccessUser, isAccessMissing, isAllowedEmail, LOCAL_HOSTS, type Acces
 import { d1Settings, isUnset, needsSetup, resolveAccess, runSetup, SetupError, TOKEN_URL } from './setup'
 import { generateToken, hashToken, toApiToken, tokenPrefix, verifyToken, type TokenRow } from './tokens'
 import { openApiSpec } from './openapi'
-import { backupKey, isBackupDate, listBackups, runScheduledBackups, toNote, toVault, type NoteRow, type VaultRow } from './backups'
 import { dispatchUpdate, selfUpdateRepo, UpdateDispatchError, versionInfo, type UpdateEnv } from './updates'
 import { notifyLive } from './live'
 import { isRateLimited, rateLimitedBody, RETRY_AFTER_S, type RateLimiter } from './rateLimit'
 import { dropNoteReminders, parseSubscription, PUSH_CRON, removeSubscription, saveSubscription, sendDuePushes, isPushEndpoint, vapidKeys } from './push'
-import { publicShare, purgeShares, revokeNoteShares, sharePage, sharePageHeaders, toShareInfo, type ShareRow } from './shares'
+import { canonicalize, fetchPostMeta, parsePostUrl } from './posts'
+import { buildPostNote, originalPostLink, textWithoutUrl } from './posts/note'
+import { INDEX_BATCH, REINDEX_BATCH, indexNotes, indexStale, searchNotes } from './search'
 import {
   BATCH_MAX_BYTES,
   BATCH_MAX_NOTES,
+  ATTACHMENT_TYPES,
   MAX_ATTACHMENT_BYTES,
-  MAX_PASSKEYS,
-  MAX_SHARES_PER_USER,
-  SHARE_DAYS,
-  SHARE_ID_RE,
   MAX_TOKENS_PER_USER,
+  NOTE_COLORS,
+  NOTE_LIMITS,
+  isTimestamp,
+  POST_LIMITS,
+  SEARCH_LIMITS,
   type BatchNoteItem,
   type BatchResult,
   type CreateTokenBody,
   type CreateTokenResponse,
-  type CreateShareBody,
-  type ShareInfo,
-  type EncryptedNote,
   type MeResponse,
-  type PasskeyRecord,
+  type NoteRecord,
   type PutNoteBody,
+  type ReindexResponse,
+  type SavePostBody,
+  type SavePostResponse,
+  type SearchResponse,
   type TokenScope,
-  type VaultRecord,
 } from '../shared/types'
 
 interface Env extends AccessEnv, UpdateEnv {
   DB: D1Database
   ASSETS: Fetcher
-  /** Optional R2 bucket for encrypted attachments. Without it the feature is off. */
+  /** Optional R2 bucket for image attachments. Without it the feature is off. */
   ATTACHMENTS?: R2Bucket
+  /** Optional Workers AI binding. Without it, search matches text only, in the browser. */
+  AI?: Ai
   /** Durable Object namespace for live sync. Without it other devices pick changes up by polling. */
   LIVE?: DurableObjectNamespace
   /** Optional per-IP limits (wrangler.jsonc `ratelimits`). Without them nothing is limited. */
@@ -50,16 +55,11 @@ export { LiveSync } from './liveObject'
 type Vars = { user: string; scope: TokenScope; via: 'session' | 'token' }
 type Ctx = Context<{ Bindings: Env; Variables: Vars }>
 
-const MAX_CIPHERTEXT = 512 * 1024 // ~384 KB plaintext / note
 const ID_RE = /^[0-9a-f-]{36}$/i
-const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/
-/** Encryption adds an IV, an auth tag and the hidden file name and type to each attachment. */
-const MAX_BLOB_BYTES = MAX_ATTACHMENT_BYTES + 4096
 const TRASH_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
-/** Same bounds the clients enforce before deriving a key (see KDF_LIMITS in packages/client). */
-const KDF_LIMITS = { memoryKiB: [19 * 1024, 256 * 1024], iterations: [2, 16], parallelism: [1, 4] } as const
-const inRange = (v: unknown, [lo, hi]: readonly [number, number]) => Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi
+const NOTE_COLUMNS =
+  'id, title, body, color, labels, reminder, imported_created_at, imported_updated_at, extra, pinned, archived, trashed_at, position, version, created_at, updated_at'
 
 /**
  * Two mounts of the same routes:
@@ -88,9 +88,7 @@ api.use('*', async (c, next) => {
     if (!user) {
       // Tell a first-time deployer apart from an expired session (see isAccessMissing);
       // `setup` sends a new deployment to the in-app setup instead of a guide.
-      const reason = isAccessMissing(c.req.raw, access)
-        ? { reason: 'access_not_set_up', setup: canSetUp(c, access) }
-        : {}
+      const reason = isAccessMissing(c.req.raw, access) ? { reason: 'access_not_set_up', setup: canSetUp(c, access) } : {}
       return c.json({ error: 'unauthorized', ...reason }, 401)
     }
     c.set('user', user)
@@ -105,7 +103,7 @@ api.use('*', async (c, next) => {
   }
 
   await next()
-  // Attachments are immutable ciphertext and set their own private caching.
+  // Attachments are immutable and set their own private caching.
   // (a WebSocket upgrade response has immutable headers)
   if (c.res.status !== 101 && !c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'no-store')
 })
@@ -125,7 +123,7 @@ const needWrite = async (c: Ctx, next: Next) => {
   await next()
 }
 
-/** Things only the signed-in owner may do in the browser: managing keys and tokens. */
+/** Things only the signed-in owner may do in the browser: managing tokens. */
 const sessionOnly = async (c: Ctx, next: Next) => {
   if (c.get('via') !== 'session') {
     return c.json({ error: 'forbidden', message: 'Only available from the NoteFlare web app.' }, 403)
@@ -133,7 +131,10 @@ const sessionOnly = async (c: Ctx, next: Next) => {
   await next()
 }
 
-// ---------- User & vault ----------
+/** Embeds notes after the response is sent. Never fails the write that triggered it: the next search or reindex catches up. */
+const indexLater = (c: Ctx, work: Promise<unknown>) => c.executionCtx.waitUntil(work.catch((err) => console.error('search index failed', err)))
+
+// ---------- User ----------
 
 // This deployment's version and, unless disabled, the newest release on GitHub.
 api.get('/version', async (c) => {
@@ -154,140 +155,14 @@ api.post('/update', sessionOnly, async (c) => {
   }
 })
 
-api.get('/me', async (c) => {
-  const row = await c.env.DB.prepare('SELECT 1 FROM vaults WHERE user_id = ?')
-    .bind(c.get('user'))
-    .first()
-  return c.json<MeResponse>({
+api.get('/me', (c) =>
+  c.json<MeResponse>({
     email: c.get('user'),
-    hasVault: !!row,
     auth: c.get('via'),
     scope: c.get('scope'),
     attachments: !!c.env.ATTACHMENTS,
-  })
-})
-
-api.get('/vault', async (c) => {
-  const row = await c.env.DB.prepare(
-    'SELECT kdf, wrapped_dek, recovery_dek, version FROM vaults WHERE user_id = ?',
-  )
-    .bind(c.get('user'))
-    .first<VaultRow>()
-  if (!row) return c.json({ error: 'not_found' }, 404)
-  return c.json<VaultRecord>({ ...toVault(row), passkeys: await listPasskeys(c.env.DB, c.get('user')) })
-})
-
-/** Create the vault (version = 0) or change the passphrase (version = current version). */
-api.put('/vault', sessionOnly, async (c) => {
-  const body = await c.req.json<VaultRecord>().catch(() => null)
-  if (
-    !body ||
-    !isB64(body.wrappedDek, 256) ||
-    !isB64(body.recoveryDek, 256) ||
-    body.kdf?.name !== 'argon2id' ||
-    !isB64(body.kdf.salt, 64) ||
-    body.kdf.salt.length < 24 || // ≥ 16 bytes
-    !inRange(body.kdf.memoryKiB, KDF_LIMITS.memoryKiB) ||
-    !inRange(body.kdf.iterations, KDF_LIMITS.iterations) ||
-    !inRange(body.kdf.parallelism, KDF_LIMITS.parallelism) ||
-    !Number.isInteger(body.version) ||
-    body.version < 0
-  ) {
-    return c.json({ error: 'bad_request' }, 400)
-  }
-  const user = c.get('user')
-  const now = Date.now()
-  const kdf = JSON.stringify({
-    name: 'argon2id',
-    salt: body.kdf.salt,
-    memoryKiB: body.kdf.memoryKiB,
-    iterations: body.kdf.iterations,
-    parallelism: body.kdf.parallelism,
-  })
-
-  if (body.version === 0) {
-    const res = await c.env.DB.prepare(
-      `INSERT INTO vaults (user_id, kdf, wrapped_dek, recovery_dek, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?) ON CONFLICT(user_id) DO NOTHING`,
-    )
-      .bind(user, kdf, body.wrappedDek, body.recoveryDek, now, now)
-      .run()
-    if (!res.meta.changes) return c.json({ error: 'conflict' }, 409)
-    return c.json({ version: 1 })
-  }
-
-  const res = await c.env.DB.prepare(
-    `UPDATE vaults SET kdf = ?, wrapped_dek = ?, recovery_dek = ?, version = version + 1, updated_at = ?
-     WHERE user_id = ? AND version = ?`,
-  )
-    .bind(kdf, body.wrappedDek, body.recoveryDek, now, user, body.version)
-    .run()
-  if (!res.meta.changes) return c.json({ error: 'conflict' }, 409)
-  return c.json({ version: body.version + 1 })
-})
-
-// ---------- Passkeys ----------
-// Extra wrapped copies of the data key, one per passkey (WebAuthn PRF). The wrapping key
-// is derived in the browser from the passkey's PRF output; the server never sees it.
-
-interface PasskeyRow {
-  id: string
-  name: string
-  salt: string
-  wrapped_dek: string
-  created_at: number
-}
-
-const CREDENTIAL_ID_RE = /^[A-Za-z0-9_-]{16,1400}$/
-
-async function listPasskeys(db: D1Database, user: string): Promise<PasskeyRecord[]> {
-  try {
-    const { results } = await db
-      .prepare('SELECT id, name, salt, wrapped_dek, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at')
-      .bind(user)
-      .all<PasskeyRow>()
-    return (results ?? []).map((r) => ({ id: r.id, name: r.name, salt: r.salt, wrappedDek: r.wrapped_dek, createdAt: r.created_at }))
-  } catch {
-    return [] // migration not applied yet: no passkeys
-  }
-}
-
-api.post('/passkeys', sessionOnly, async (c) => {
-  const body = await c.req.json<Partial<PasskeyRecord>>().catch(() => null)
-  const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 64) : ''
-  if (
-    !body ||
-    typeof body.id !== 'string' ||
-    !CREDENTIAL_ID_RE.test(body.id) ||
-    !name ||
-    !isB64(body.salt, 64) ||
-    body.salt.length < 43 || // ≥ 32 bytes
-    !isB64(body.wrappedDek, 256)
-  ) {
-    return c.json({ error: 'bad_request' }, 400)
-  }
-  const user = c.get('user')
-  const count = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM passkeys WHERE user_id = ?').bind(user).first<{ n: number }>()
-  if ((count?.n ?? 0) >= MAX_PASSKEYS) {
-    return c.json({ error: 'too_many_passkeys', message: `Remove a passkey first (limit ${MAX_PASSKEYS}).` }, 409)
-  }
-  const rec: PasskeyRecord = { id: body.id, name, salt: body.salt, wrappedDek: body.wrappedDek, createdAt: Date.now() }
-  const res = await c.env.DB.prepare(
-    `INSERT INTO passkeys (user_id, id, name, salt, wrapped_dek, created_at) VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, id) DO NOTHING`,
-  )
-    .bind(user, rec.id, rec.name, rec.salt, rec.wrappedDek, rec.createdAt)
-    .run()
-  if (!res.meta.changes) return c.json({ error: 'conflict' }, 409)
-  return c.json(rec, 201)
-})
-
-api.delete('/passkeys/:id', sessionOnly, async (c) => {
-  const res = await c.env.DB.prepare('DELETE FROM passkeys WHERE user_id = ? AND id = ?')
-    .bind(c.get('user'), c.req.param('id') ?? '')
-    .run()
-  return res.meta.changes ? c.body(null, 204) : c.json({ error: 'not_found' }, 404)
-})
+  }),
+)
 
 // ---------- Live sync ----------
 
@@ -313,12 +188,11 @@ api.get('/live', sessionOnly, async (c) => {
 api.get('/notes', async (c) => {
   const since = Number(c.req.query('since') ?? 0) || 0
   const { results } = await c.env.DB.prepare(
-    `SELECT id, ciphertext, iv, pinned, archived, trashed_at, position, version, created_at, updated_at
-     FROM notes WHERE user_id = ? AND updated_at > ? ORDER BY updated_at`,
+    `SELECT ${NOTE_COLUMNS} FROM notes WHERE user_id = ? AND updated_at > ? ORDER BY updated_at`,
   )
     .bind(c.get('user'), since)
     .all<NoteRow>()
-  return c.json<EncryptedNote[]>(results.map(toNote))
+  return c.json<NoteRecord[]>(results.map(toNote))
 })
 
 /** Ids and versions of every note, so clients can drop notes deleted on another device. */
@@ -333,7 +207,7 @@ api.get('/notes/:id', async (c) => {
   const id = c.req.param('id') ?? ''
   if (!ID_RE.test(id)) return c.json({ error: 'bad_request' }, 400)
   const row = await getNote(c.env.DB, c.get('user'), id)
-  return row ? c.json<EncryptedNote>(toNote(row)) : c.json({ error: 'not_found' }, 404)
+  return row ? c.json<NoteRecord>(toNote(row)) : c.json({ error: 'not_found' }, 404)
 })
 
 api.put('/notes/:id', needWrite, async (c) => {
@@ -344,36 +218,35 @@ api.put('/notes/:id', needWrite, async (c) => {
   }
   const user = c.get('user')
   const now = Date.now()
+  const fields = [body.title, body.body, body.color, JSON.stringify(body.labels), ...optionalFields(body)] as const
   const flags = [body.pinned ? 1 : 0, body.archived ? 1 : 0, body.trashedAt, body.position] as const
 
   const res =
     body.baseVersion === 0
       ? await c.env.DB.prepare(
-          `INSERT INTO notes (id, user_id, ciphertext, iv, pinned, archived, trashed_at, position, version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(user_id, id) DO NOTHING`,
+          `INSERT INTO notes (id, user_id, title, body, color, labels, reminder, imported_created_at, imported_updated_at, extra, pinned, archived, trashed_at, position, version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(user_id, id) DO NOTHING`,
         )
-          .bind(id, user, body.ciphertext, body.iv, ...flags, now, now)
+          .bind(id, user, ...fields, ...flags, now, now)
           .run()
       : await c.env.DB.prepare(
-          `UPDATE notes SET ciphertext = ?, iv = ?, pinned = ?, archived = ?, trashed_at = ?, position = ?,
-             version = version + 1, updated_at = ?
+          `UPDATE notes SET title = ?, body = ?, color = ?, labels = ?, reminder = ?, imported_created_at = ?, imported_updated_at = ?, extra = ?,
+             pinned = ?, archived = ?, trashed_at = ?, position = ?, version = version + 1, updated_at = ?
            WHERE user_id = ? AND id = ? AND version = ?`,
         )
-          .bind(body.ciphertext, body.iv, ...flags, now, user, id, body.baseVersion)
+          .bind(...fields, ...flags, now, user, id, body.baseVersion)
           .run()
 
-  // A note moved to the trash stops being shared; restoring it doesn't bring its links back.
-  if (res.meta.changes && body.trashedAt !== null) {
-    await revokeNoteShares(c.env.DB, user, id)
-    await dropNoteReminders(c.env.DB, user, id).catch(() => {}) // the push tables may not exist yet
-  }
   const row = await getNote(c.env.DB, user, id)
   if (!res.meta.changes) {
     // Conflict: return the current server copy so the client can resolve it.
     return row ? c.json({ error: 'conflict', current: toNote(row) }, 409) : c.json({ error: 'not_found' }, 404)
   }
+  // A note moved to the trash stops reminding.
+  if (body.trashedAt !== null) await dropNoteReminders(c.env.DB, user, id).catch(() => {}) // the push tables may not exist yet
+  indexLater(c, indexNotes(c.env, user, [id]))
   notifyLive(c.env, c.executionCtx, user, [{ id, version: row!.version }])
-  return c.json<EncryptedNote>(toNote(row!))
+  return c.json<NoteRecord>(toNote(row!))
 })
 
 /**
@@ -397,12 +270,26 @@ api.post('/notes/batch', needWrite, async (c) => {
   const user = c.get('user')
   const now = Date.now()
   const stmt = c.env.DB.prepare(
-    `INSERT INTO notes (id, user_id, ciphertext, iv, pinned, archived, trashed_at, position, version, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(user_id, id) DO NOTHING`,
+    `INSERT INTO notes (id, user_id, title, body, color, labels, reminder, imported_created_at, imported_updated_at, extra, pinned, archived, trashed_at, position, version, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(user_id, id) DO NOTHING`,
   )
   const results = await c.env.DB.batch(
     notes.map((n) =>
-      stmt.bind(n.id, user, n.ciphertext, n.iv, n.pinned ? 1 : 0, n.archived ? 1 : 0, n.trashedAt, n.position, now, now),
+      stmt.bind(
+        n.id,
+        user,
+        n.title,
+        n.body,
+        n.color,
+        JSON.stringify(n.labels),
+        ...optionalFields(n),
+        n.pinned ? 1 : 0,
+        n.archived ? 1 : 0,
+        n.trashedAt,
+        n.position,
+        now,
+        now,
+      ),
     ),
   )
 
@@ -411,82 +298,76 @@ api.post('/notes/batch', needWrite, async (c) => {
     if (r.meta.changes) out.created.push({ id: notes[i].id, version: 1, createdAt: now, updatedAt: now })
     else out.skipped.push(notes[i].id)
   })
+  // Not embedded here: 40 inserts already use most of D1 Free's 50 queries per invocation. Searches and reindex pick the new notes up.
   notifyLive(c.env, c.executionCtx, user, out.created.map(({ id, version }) => ({ id, version })))
   return c.json(out)
 })
 
-/** Delete forever (only notes already in the trash). */
-api.delete('/notes/:id', needWrite, async (c) => {
-  const id = c.req.param('id') ?? ''
-  const res = await c.env.DB.prepare(
-    'DELETE FROM notes WHERE user_id = ? AND id = ? AND trashed_at IS NOT NULL',
-  )
-    .bind(c.get('user'), id)
-    .run()
-  if (!res.meta.changes) return c.json({ error: 'not_found' }, 404)
-  await revokeNoteShares(c.env.DB, c.get('user'), id)
-  await dropNoteReminders(c.env.DB, c.get('user'), id).catch(() => {})
-  notifyLive(c.env, c.executionCtx, c.get('user'), [{ id, version: 0 }])
-  return c.body(null, 204)
-})
-
-// ---------- Shared links (web app only; the public side is /api/share/:id and /s/:id) ----------
-
-api.get('/shares', sessionOnly, async (c) => {
-  const { results } = await c.env.DB.prepare(
-    `SELECT id, note_id, expires_at, created_at FROM shares
-     WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC`,
-  )
-    .bind(c.get('user'), Date.now())
-    .all<ShareRow>()
-  return c.json<ShareInfo[]>((results ?? []).map(toShareInfo))
-})
-
-api.post('/shares', sessionOnly, async (c) => {
-  const body = await c.req.json<CreateShareBody>().catch(() => null)
+/**
+ * Save a shared social post as a note in the Posts folder. A post that is already saved
+ * (same canonical link, not in the trash) is returned instead of saved again.
+ * The page is fetched only for links on the platform allowlist (worker/posts/url.ts).
+ */
+api.post('/posts', needWrite, async (c) => {
+  const body = await c.req.json<Partial<SavePostBody>>().catch(() => null)
   if (
-    !body ||
-    typeof body.id !== 'string' ||
-    !SHARE_ID_RE.test(body.id) ||
-    typeof body.noteId !== 'string' ||
-    !ID_RE.test(body.noteId) ||
-    !isB64(body.ciphertext, MAX_CIPHERTEXT) ||
-    !isB64(body.iv, 24) ||
-    !(SHARE_DAYS as readonly unknown[]).includes(body.days)
+    typeof body?.url !== 'string' ||
+    body.url.length > POST_LIMITS.url ||
+    (body.text !== undefined && (typeof body.text !== 'string' || body.text.length > POST_LIMITS.text))
   ) {
     return c.json({ error: 'bad_request' }, 400)
   }
+  const url = body.url.trim()
+  const target = parsePostUrl(url)
+  if (!target) {
+    return c.json({ error: 'unsupported_url', message: 'Send an https link to an Instagram, Facebook, TikTok or Threads post.' }, 400)
+  }
+
+  const meta = await fetchPostMeta(url) // never throws; a failed fetch leaves the link alone
+  // A failed fetch echoes the link as shared; drop its tracking parameters so a retry still matches.
+  const canonicalUrl = meta.canonicalUrl === url ? canonicalize(target.url, target.platform) : meta.canonicalUrl
+
   const user = c.get('user')
-  const note = await getNote(c.env.DB, user, body.noteId)
-  if (!note || note.trashed_at !== null) return c.json({ error: 'not_found' }, 404)
-  const count = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM shares WHERE user_id = ?').bind(user).first<{ n: number }>()
-  if ((count?.n ?? 0) >= MAX_SHARES_PER_USER) {
-    return c.json({ error: 'too_many_shares', message: `Revoke a link first (limit ${MAX_SHARES_PER_USER}).` }, 409)
-  }
-  const now = Date.now()
-  const row: ShareRow = {
-    id: body.id,
-    note_id: body.noteId,
-    ciphertext: body.ciphertext,
-    iv: body.iv,
-    expires_at: body.days ? now + body.days * DAY_MS : null,
-    created_at: now,
-  }
-  const res = await c.env.DB.prepare(
-    `INSERT INTO shares (id, user_id, note_id, ciphertext, iv, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+  const existing = await c.env.DB.prepare(
+    `SELECT ${NOTE_COLUMNS} FROM notes WHERE user_id = ? AND trashed_at IS NULL AND instr(body, ?) > 0 ORDER BY created_at LIMIT 1`,
   )
-    .bind(row.id, user, row.note_id, row.ciphertext, row.iv, row.expires_at, row.created_at)
+    .bind(user, originalPostLink(canonicalUrl))
+    .first<NoteRow>()
+  if (existing) return c.json<SavePostResponse>({ ...toNote(existing), created: false })
+
+  const note = buildPostNote({
+    ...meta,
+    canonicalUrl,
+    host: target.url.hostname,
+    text: textWithoutUrl(body.text, url),
+  })
+  const id = crypto.randomUUID()
+  const now = Date.now()
+  await c.env.DB.prepare(
+    `INSERT INTO notes (id, user_id, title, body, color, labels, pinned, archived, trashed_at, position, version, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'default', ?, 0, 0, NULL, ?, 1, ?, ?)`,
+  )
+    .bind(id, user, note.title, note.body, JSON.stringify(note.labels), now, now, now)
     .run()
-  if (!res.meta.changes) return c.json({ error: 'conflict' }, 409)
-  return c.json<ShareInfo>(toShareInfo(row), 201)
+  indexLater(c, indexNotes(c.env, user, [id]))
+  notifyLive(c.env, c.executionCtx, user, [{ id, version: 1 }])
+  return c.json<SavePostResponse>({ ...toNote((await getNote(c.env.DB, user, id))!), created: true }, 201)
 })
 
-api.delete('/shares/:id', sessionOnly, async (c) => {
-  const res = await c.env.DB.prepare('DELETE FROM shares WHERE user_id = ? AND id = ?')
-    .bind(c.get('user'), c.req.param('id') ?? '')
-    .run()
-  return res.meta.changes ? c.body(null, 204) : c.json({ error: 'not_found' }, 404)
+/** Delete forever (only notes already in the trash). */
+api.delete('/notes/:id', needWrite, async (c) => {
+  const user = c.get('user')
+  const id = c.req.param('id') ?? ''
+  const [res] = await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM notes WHERE user_id = ? AND id = ? AND trashed_at IS NOT NULL').bind(user, id),
+    c.env.DB.prepare(
+      'DELETE FROM note_embeddings WHERE user_id = ? AND note_id = ? AND NOT EXISTS (SELECT 1 FROM notes WHERE user_id = ? AND id = ?)',
+    ).bind(user, id, user, id),
+  ])
+  if (!res.meta.changes) return c.json({ error: 'not_found' }, 404)
+  await dropNoteReminders(c.env.DB, user, id).catch(() => {})
+  notifyLive(c.env, c.executionCtx, user, [{ id, version: 0 }])
+  return c.body(null, 204)
 })
 
 // ---------- Reminder notifications while the app is closed (web app only, opt-in per device) ----------
@@ -515,13 +396,48 @@ api.post('/push/unsubscribe', sessionOnly, async (c) => {
   return c.body(null, 204)
 })
 
-// ---------- API tokens (web app only) ----------
+// ---------- Search ----------
+
+/**
+ * Notes by meaning. `available: false` (with status 200) means this deployment has no Workers AI or it
+ * failed just now; the client then shows only what its own text match found.
+ */
+api.get('/search', async (c) => {
+  const q = (c.req.query('q') ?? '').trim()
+  const asked = Number(c.req.query('limit') ?? SEARCH_LIMITS.defaultResults)
+  if (!q || q.length > SEARCH_LIMITS.query || !Number.isInteger(asked) || asked < 1) return c.json({ error: 'bad_request' }, 400)
+  const user = c.get('user')
+  const { AI } = c.env
+  if (!AI) return c.json<SearchResponse>({ results: [], available: false })
+  try {
+    const results = await searchNotes({ DB: c.env.DB, AI }, user, q, Math.min(asked, SEARCH_LIMITS.results))
+    // Notes written before search existed, or whose embedding failed, become searchable a few at a time.
+    indexLater(c, indexStale(c.env, user, INDEX_BATCH))
+    return c.json<SearchResponse>({ results, available: true })
+  } catch (err) {
+    console.error('search failed', err)
+    return c.json<SearchResponse>({ results: [], available: false })
+  }
+})
+
+/** Embeds the next batch of notes that have no current vector. Call until `remaining` is 0. */
+api.post('/search/reindex', needWrite, async (c) => {
+  try {
+    return c.json<ReindexResponse>({ ...(await indexStale(c.env, c.get('user'), REINDEX_BATCH)), available: !!c.env.AI })
+  } catch (err) {
+    console.error('reindex failed', err)
+    return c.json<ReindexResponse>({ indexed: 0, remaining: 0, available: false })
+  }
+})
 
 // ---------- Attachments ----------
-// Encrypted files in R2, one object per attachment under the owner's own prefix.
-// The server never sees what they are: the bytes and the file type are inside the ciphertext.
+// Files in R2, one object per attachment under the owner's own prefix. An image of a type in
+// ATTACHMENT_TYPES is stored and served as that type. Any other file is stored with its name
+// and declared type on the side but always served as a download (octet-stream, attachment),
+// so an uploaded page or script can never run on this origin.
 
 const blobKey = (c: Ctx, id: string) => `${c.get('user')}/${id}`
+const isImageType = (v: unknown): v is (typeof ATTACHMENT_TYPES)[number] => (ATTACHMENT_TYPES as readonly unknown[]).includes(v)
 const noAttachments = (c: Ctx) =>
   c.json({ error: 'attachments_disabled', message: 'This deployment has no storage for attachments. Add the ATTACHMENTS R2 binding.' }, 501)
 
@@ -530,12 +446,18 @@ api.put('/blobs/:id', needWrite, async (c) => {
   if (!bucket) return noAttachments(c)
   const id = c.req.param('id') ?? ''
   if (!ID_RE.test(id)) return c.json({ error: 'invalid_id' }, 400)
+  const declared = c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() || 'application/octet-stream'
+  const type = isImageType(declared) ? declared : 'application/octet-stream'
+  const name = fileNameHeader(c.req.header('X-File-Name'))
   const tooLarge = () => c.json({ error: 'too_large', message: `An attachment can be at most ${MAX_ATTACHMENT_BYTES} bytes.` }, 413)
-  if (Number(c.req.header('Content-Length') ?? 0) > MAX_BLOB_BYTES) return tooLarge()
+  if (Number(c.req.header('Content-Length') ?? 0) > MAX_ATTACHMENT_BYTES) return tooLarge()
   const body = await c.req.arrayBuffer()
-  if (!body.byteLength) return c.json({ error: 'invalid_body', message: 'Send the encrypted attachment as the request body.' }, 400)
-  if (body.byteLength > MAX_BLOB_BYTES) return tooLarge()
-  await bucket.put(blobKey(c, id), body)
+  if (!body.byteLength) return c.json({ error: 'invalid_body', message: 'Send the file as the request body.' }, 400)
+  if (body.byteLength > MAX_ATTACHMENT_BYTES) return tooLarge()
+  const customMetadata: Record<string, string> = {}
+  if (type !== declared) customMetadata.type = declared.slice(0, 255)
+  if (name) customMetadata.name = name
+  await bucket.put(blobKey(c, id), body, { httpMetadata: { contentType: type }, ...(Object.keys(customMetadata).length ? { customMetadata } : {}) })
   return c.json({ id, size: body.byteLength }, 201)
 })
 
@@ -546,13 +468,20 @@ api.get('/blobs/:id', async (c) => {
   if (!ID_RE.test(id)) return c.json({ error: 'invalid_id' }, 400)
   const object = await bucket.get(blobKey(c, id))
   if (!object) return c.json({ error: 'not_found' }, 404)
+  const stored = object.httpMetadata?.contentType
+  const image = isImageType(stored)
+  const name = object.customMetadata?.name
   return new Response(object.body, {
     headers: {
-      'Content-Type': 'application/octet-stream',
+      'Content-Type': image ? stored : 'application/octet-stream',
+      ...(image ? {} : { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name ?? 'file')}` }),
+      ...(name ? { 'X-File-Name': encodeURIComponent(name) } : {}),
+      ...(object.customMetadata?.type ? { 'X-File-Type': object.customMetadata.type } : {}),
       'Content-Length': String(object.size),
-      // Ciphertext for one id never changes, and only its owner can ask for it.
+      // The bytes for one id never change, and only its owner can ask for them.
       'Cache-Control': 'private, max-age=31536000, immutable',
       'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
     },
   })
 })
@@ -566,29 +495,7 @@ api.delete('/blobs/:id', needWrite, async (c) => {
   return c.body(null, 204)
 })
 
-// ---------- Scheduled backups ----------
-// The daily cron saves each user's encrypted vault and notes (the file the app exports) in the same bucket.
-
-api.get('/backups', async (c) => {
-  const bucket = c.env.ATTACHMENTS
-  return c.json({ backups: bucket ? await listBackups(bucket, c.get('user')) : [] })
-})
-
-api.get('/backups/:date', async (c) => {
-  const bucket = c.env.ATTACHMENTS
-  if (!bucket) return noAttachments(c)
-  const date = c.req.param('date') ?? ''
-  if (!isBackupDate(date)) return c.json({ error: 'invalid_date' }, 400)
-  const object = await bucket.get(backupKey(c.get('user'), date))
-  if (!object) return c.json({ error: 'not_found' }, 404)
-  return new Response(object.body, {
-    headers: {
-      'Content-Type': 'application/json',
-      'Content-Disposition': `attachment; filename="noteflare-backup-${date}.json"`,
-      'Cache-Control': 'private, no-store',
-    },
-  })
-})
+// ---------- API tokens (web app only) ----------
 
 api.get('/tokens', sessionOnly, async (c) => {
   const { results } = await c.env.DB.prepare(
@@ -664,7 +571,7 @@ app.use(
   '/api/v1/*',
   cors({
     origin: '*',
-    allowHeaders: ['Authorization', 'Content-Type', 'CF-Access-Client-Id', 'CF-Access-Client-Secret'],
+    allowHeaders: ['Authorization', 'Content-Type', 'X-File-Name', 'CF-Access-Client-Id', 'CF-Access-Client-Secret'],
     allowMethods: ['GET', 'PUT', 'POST', 'DELETE', 'OPTIONS'],
     maxAge: 86400,
   }),
@@ -722,22 +629,6 @@ app.post('/api/setup', async (c) => {
   }
 })
 
-// ---------- Public shared links ----------
-// The only routes open to anyone: ciphertext of one shared note, and the page that decrypts it.
-// The key is in the link's #fragment, which never reaches this server.
-
-app.get('/api/share/:id', async (c) => {
-  c.header('Cache-Control', 'no-store')
-  const id = c.req.param('id')
-  const shared = SHARE_ID_RE.test(id) ? await publicShare(c.env.DB, id).catch(() => null) : null
-  return shared ? c.json(shared) : c.json({ error: 'not_found' }, 404)
-})
-
-app.get('/s/:id', (c) => {
-  const nonce = crypto.randomUUID().replace(/-/g, '')
-  return c.body(sharePage(nonce), 200, sharePageHeaders(nonce))
-})
-
 app.route('/api/v1', api)
 app.route('/api', api)
 app.all('/api/*', (c) => c.json({ error: 'not_found' }, 404))
@@ -749,32 +640,99 @@ app.onError((err, c) => {
 
 // ---------- helpers ----------
 
+interface NoteRow {
+  id: string
+  title: string
+  body: string
+  color: string
+  labels: string
+  reminder: number | null
+  imported_created_at: number | null
+  imported_updated_at: number | null
+  extra: string | null
+  pinned: number
+  archived: number
+  trashed_at: number | null
+  position: number
+  version: number
+  created_at: number
+  updated_at: number
+}
+
 function getNote(db: D1Database, user: string, id: string) {
   return db
     .prepare(
-      `SELECT id, ciphertext, iv, pinned, archived, trashed_at, position, version, created_at, updated_at
-       FROM notes WHERE user_id = ? AND id = ?`,
+      `SELECT ${NOTE_COLUMNS} FROM notes WHERE user_id = ? AND id = ?`,
     )
     .bind(user, id)
     .first<NoteRow>()
+}
+
+function toNote(r: NoteRow): NoteRecord {
+  return {
+    id: r.id,
+    title: r.title,
+    body: r.body,
+    color: r.color as NoteRecord['color'],
+    labels: JSON.parse(r.labels) as string[],
+    ...(r.reminder !== null ? { reminder: r.reminder } : {}),
+    ...(r.imported_created_at !== null ? { importedCreatedAt: r.imported_created_at } : {}),
+    ...(r.imported_updated_at !== null ? { importedUpdatedAt: r.imported_updated_at } : {}),
+    ...(r.extra ? { extra: JSON.parse(r.extra) as Record<string, unknown> } : {}),
+    pinned: !!r.pinned,
+    archived: !!r.archived,
+    trashedAt: r.trashed_at,
+    position: r.position,
+    version: r.version,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }
 }
 
 function isValidNoteBody(b: unknown): b is Omit<PutNoteBody, 'baseVersion'> & { baseVersion?: number } {
   if (!b || typeof b !== 'object') return false
   const n = b as Record<string, unknown>
   return (
-    isB64(n.ciphertext, MAX_CIPHERTEXT) &&
-    isB64(n.iv, 24) &&
+    typeof n.title === 'string' &&
+    n.title.length <= NOTE_LIMITS.title &&
+    typeof n.body === 'string' &&
+    n.body.length <= NOTE_LIMITS.body &&
+    (NOTE_COLORS as readonly unknown[]).includes(n.color) &&
+    Array.isArray(n.labels) &&
+    n.labels.length <= NOTE_LIMITS.labels &&
+    n.labels.every((l) => typeof l === 'string' && l.length <= NOTE_LIMITS.label) &&
     typeof n.pinned === 'boolean' &&
     typeof n.archived === 'boolean' &&
     typeof n.position === 'number' &&
     Number.isFinite(n.position) &&
-    (n.trashedAt === null || (typeof n.trashedAt === 'number' && Number.isFinite(n.trashedAt)))
+    (n.trashedAt === null || (typeof n.trashedAt === 'number' && Number.isFinite(n.trashedAt))) &&
+    (n.reminder === undefined || isTimestamp(n.reminder)) &&
+    (n.importedCreatedAt === undefined || isTimestamp(n.importedCreatedAt)) &&
+    (n.importedUpdatedAt === undefined || isTimestamp(n.importedUpdatedAt)) &&
+    (n.extra === undefined || isExtra(n.extra))
   )
 }
 
-function isB64(v: unknown, maxLen: number): v is string {
-  return typeof v === 'string' && v.length > 0 && v.length <= maxLen && B64_RE.test(v)
+/** Fields a newer app wrote: a plain JSON object of reasonable size. */
+function isExtra(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v) && JSON.stringify(v).length <= NOTE_LIMITS.extra
+}
+
+/** The optional columns of a note body, in column order: reminder, imported dates, extra. */
+function optionalFields(n: { reminder?: number; importedCreatedAt?: number; importedUpdatedAt?: number; extra?: Record<string, unknown> }) {
+  const extra = n.extra && Object.keys(n.extra).length ? JSON.stringify(n.extra) : null
+  return [n.reminder ?? null, n.importedCreatedAt ?? null, n.importedUpdatedAt ?? null, extra] as const
+}
+
+/** The file name a client sent with an attachment (percent-encoded), cleaned to one plain line. */
+function fileNameHeader(v: string | undefined): string | undefined {
+  if (!v) return undefined
+  try {
+    const name = decodeURIComponent(v).replace(/[\u0000-\u001f\u007f/\\]/g, ' ').trim().slice(0, 255)
+    return name || undefined
+  } catch {
+    return undefined
+  }
 }
 
 export default {
@@ -788,7 +746,9 @@ export default {
     await env.DB.prepare('DELETE FROM notes WHERE trashed_at IS NOT NULL AND trashed_at < ?')
       .bind(Date.now() - TRASH_TTL_MS)
       .run()
-    await purgeShares(env.DB).catch(() => {}) // the shares table may not exist yet
-    await runScheduledBackups(env)
+    // Vectors left behind by an embedding job that finished after its note was deleted.
+    await env.DB.prepare(
+      'DELETE FROM note_embeddings WHERE NOT EXISTS (SELECT 1 FROM notes n WHERE n.user_id = note_embeddings.user_id AND n.id = note_embeddings.note_id)',
+    ).run()
   },
 } satisfies ExportedHandler<Env>

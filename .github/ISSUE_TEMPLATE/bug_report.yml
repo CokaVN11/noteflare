@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for reporting. **Security problems go through [private reporting](https://github.com/homielab/noteflare/security/advisories/new), not here.**
-        Never paste note content, your passphrase, recovery code or API tokens.
+        Never paste note content or API tokens.
   - type: textarea
     id: what
     attributes:

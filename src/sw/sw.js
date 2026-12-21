@@ -5,9 +5,9 @@
  * - Page loads go to the network first: when the Cloudflare Access session has
  *   expired, the login redirect must reach the browser. The cached shell is used
  *   only when the network fails or is too slow.
- * - /api is never touched here. Notes are cached by the app itself, encrypted, in IndexedDB.
- * - A push (reminder notifications, opt-in) shows a notification with fixed words: the worker
- *   has no key, so it can't read a note. A click opens the app on that note once it's unlocked.
+ * - /api is never touched here. Notes are cached by the app itself, in IndexedDB.
+ * - A push (reminder notifications, opt-in) shows a notification with fixed words, in the
+ *   language the app saved. A click opens the app on that note.
  * - A new version installs in the background and waits. The app asks the user to reload,
  *   then sends SKIP_WAITING, so a page never runs against assets from another version.
  *
@@ -112,7 +112,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return
   const url = new URL(req.url)
   if (url.origin !== self.location.origin) return
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/s/') || url.pathname.startsWith('/cdn-cgi/')) return
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/cdn-cgi/')) return
 
   if (req.mode === 'navigate') {
     event.respondWith(navigate(req, event.preloadResponse))

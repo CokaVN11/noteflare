@@ -1,9 +1,9 @@
 /**
  * Import Markdown from folders/files the user drops or picks.
- * Everything is read and parsed in the browser; only ciphertext is uploaded.
+ * Everything is read and parsed in the browser before the notes are uploaded.
  * Loaded on demand (ImportDropzone); what the app needs at once is in importFiles.ts.
  */
-import { NOTE_COLORS, type NoteColor } from './crypto'
+import { NOTE_COLORS, type NoteColor } from '../../shared/types'
 import {
   isEnexPath,
   isImportMediaPath,

@@ -3,7 +3,7 @@
  * needs at once. The parsers load on demand: importMarkdown.ts, importKeep.ts and the others.
  */
 import { ATTACHMENT_TYPES } from '../../shared/types'
-import type { NotePayload } from './crypto'
+import type { NoteContent } from '../../shared/types'
 
 export interface SourceFile {
   /** Relative path, e.g. "Vault/Work/plan.md". */
@@ -19,7 +19,7 @@ export interface ImportImage {
   type: string
 }
 
-export interface ParsedNote extends NotePayload {
+export interface ParsedNote extends NoteContent {
   /** The id the note had in the Markdown file it was exported to, so a re-import keeps its links. */
   originalId?: string
   pinned: boolean
@@ -37,7 +37,7 @@ export const isNoteId = (id: unknown): id is string => typeof id === 'string' &&
 export const MD_EXT = /\.(md|markdown|mdown|mkd)$/i
 /** Tool/system folders common in Obsidian vaults, git repos… */
 const SKIP_DIR = /^(\.git|\.obsidian|\.trash|\.github|node_modules|__MACOSX)$/i
-export const MAX_IMPORT_CHARS = 350_000 // fits the API's 512 KB ciphertext limit
+export const MAX_IMPORT_CHARS = 350_000 // below the API's body limit (NOTE_LIMITS.body)
 /** A whole-account export file (Evernote, Simplenote, Standard Notes) can hold thousands of notes. */
 export const MAX_EXPORT_BYTES = 100 * 1024 * 1024
 
@@ -114,9 +114,9 @@ const BLOB_IMAGE = /!\[([^\]]*)\]\(\/api\/blobs\/[0-9a-f-]{36}(?:#[^)\s]*)?\)/gi
 /** The alt text an uploaded image gets from its file name (must match `uploadAttachment`). */
 export const imageAlt = (fileName: string) => fileName.replace(/\.[^.]+$/, '').replace(/[[\]\n\r]/g, ' ').trim() || 'image'
 const textOnly = (body: string) => body.replace(BLOB_IMAGE, '').trim()
-const textKey = (n: Pick<NotePayload, 'title' | 'body'>) => `${n.title.trim()}\u0000${textOnly(n.body)}`
+const textKey = (n: Pick<NoteContent, 'title' | 'body'>) => `${n.title.trim()}\u0000${textOnly(n.body)}`
 /** Duplicate key: same title + text + image names counts as already imported (blob ids differ per upload, so they are left out). */
-type Keyed = Pick<NotePayload, 'title' | 'body'> & { images?: ImportImage[] }
+type Keyed = Pick<NoteContent, 'title' | 'body'> & { images?: ImportImage[] }
 /** Names of the note's attachment images: those in its body, then those still to upload (types the app can't show are never uploaded). */
 const imageNames = (n: Keyed) => {
   const isSupported = (i: ImportImage) => !i.type || (ATTACHMENT_TYPES as readonly string[]).includes(i.type)
@@ -130,12 +130,16 @@ export const dedupeKey = (n: Keyed) => {
  * The parsed notes that are not already there (and not twice in `parsed`). A note that carries
  * its `originalId` is a duplicate when that id exists, whatever its text; others go by text.
  */
-export function freshNotes(parsed: ParsedNote[], existing: Iterable<Pick<NotePayload, 'title' | 'body'> & { id?: string }>): ParsedNote[] {
+export function freshNotes(
+  parsed: ParsedNote[],
+  existing: Iterable<Pick<NoteContent, 'title' | 'body'> & { id?: string; trashedAt?: number | null }>,
+): ParsedNote[] {
   const seen = new Set<string>()
-  const knownIds = new Set<string>()
+  const knownIds = new Set<string>() // every id, trashed ones too: an import must not write over a note in the trash
   const byText = new Map<string, string[][]>() // image names of each existing note with that title and text
   for (const n of existing) {
     if (n.id) knownIds.add(n.id)
+    if (n.trashedAt) continue // a note in the trash doesn't stop the same text being imported again
     seen.add(dedupeKey(n))
     const key = textKey(n)
     byText.set(key, [...(byText.get(key) ?? []), imageNames(n)])

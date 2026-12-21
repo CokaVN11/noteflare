@@ -1,10 +1,10 @@
 /**
  * OpenAPI 3.1 description of the public API, served at /api/v1/openapi.json.
- * The encryption format is documented in docs/API.md; the server only ever
- * handles the encrypted fields described here.
+ * Notes are plain JSON; docs/API.md describes the same shapes with examples.
  */
 export function openApiSpec(origin: string) {
-  const b64 = { type: 'string', contentEncoding: 'base64' } as const
+  const colors = ['default', 'sand', 'sage', 'sky', 'lilac', 'rose', 'clay', 'slate']
+  const imageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']
   const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` })
   const json = (schema: object) => ({ content: { 'application/json': { schema } } })
   const error = (description: string) => ({ description, ...json(ref('Error')) })
@@ -16,9 +16,8 @@ export function openApiSpec(origin: string) {
       title: 'NoteFlare API',
       version: '1.0.0',
       description:
-        'End-to-end encrypted notes. Every note body is AES-256-GCM ciphertext produced by the client; ' +
-        'the server never sees plaintext. Clients need a personal access token to call the API and ' +
-        "the user's passphrase to decrypt notes. See docs/API.md for the encryption format.",
+        'Plain-text Markdown notes with labels, colors, reminders and attachments. The server stores note ' +
+        'content as sent and can read it. Clients need a personal access token to call the API.',
       license: { name: 'MIT' },
     },
     servers: [{ url: `${origin}/api/v1` }],
@@ -39,63 +38,86 @@ export function openApiSpec(origin: string) {
         },
         Me: {
           type: 'object',
-          required: ['email', 'hasVault', 'auth', 'scope', 'attachments'],
+          required: ['email', 'auth', 'scope', 'attachments'],
           properties: {
             email: { type: 'string' },
-            hasVault: { type: 'boolean' },
             auth: { enum: ['session', 'token'] },
             scope: { enum: ['read', 'write'] },
-            attachments: { type: 'boolean', description: 'This deployment can store encrypted attachments' },
+            attachments: { type: 'boolean', description: 'This deployment can store attachments' },
           },
         },
-        Vault: {
+        NoteContent: {
           type: 'object',
-          description: 'The data key (DEK), wrapped with a passphrase-derived key and with the recovery key.',
-          required: ['kdf', 'wrappedDek', 'recoveryDek', 'version'],
+          required: ['title', 'body', 'color', 'labels'],
           properties: {
-            kdf: {
+            title: { type: 'string', maxLength: 1000 },
+            body: { type: 'string', maxLength: 400000, description: 'Markdown' },
+            color: { enum: colors },
+            labels: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 200 } },
+            reminder: { type: 'integer', description: 'When to remind, ms since epoch. Leave it out for no reminder.' },
+            importedCreatedAt: { type: 'integer', description: 'Original creation date (ms) of a note imported from another app' },
+            importedUpdatedAt: { type: 'integer', description: 'Original last-edit date (ms) of an imported note; dropped on its first edit' },
+            extra: {
               type: 'object',
-              required: ['name', 'salt', 'memoryKiB', 'iterations', 'parallelism'],
-              properties: {
-                name: { const: 'argon2id' },
-                salt: b64,
-                memoryKiB: { type: 'integer' },
-                iterations: { type: 'integer' },
-                parallelism: { type: 'integer' },
-              },
+              description: 'Fields a newer app wrote. Send back what you got so saving does not delete them; at most 64 KB of JSON.',
             },
-            wrappedDek: { ...b64, description: 'iv (12 bytes) || AES-GCM(KEK, DEK), AAD "noteflare:dek:v1"' },
-            recoveryDek: { ...b64, description: 'Same, wrapped with the recovery key' },
-            version: { type: 'integer' },
           },
         },
         Note: {
-          type: 'object',
-          required: ['id', 'ciphertext', 'iv', 'pinned', 'archived', 'trashedAt', 'position', 'version', 'createdAt', 'updatedAt'],
-          properties: {
-            id: { type: 'string', format: 'uuid' },
-            ciphertext: { ...b64, description: 'AES-256-GCM(DEK, JSON {title, body, color, labels, reminder?}), AAD "note:<id>"' },
-            iv: { ...b64, description: '12 random bytes' },
-            pinned: { type: 'boolean' },
-            archived: { type: 'boolean' },
-            trashedAt: { type: ['integer', 'null'], description: 'ms since epoch; null = not in trash' },
-            position: { type: 'number', description: 'Sort key, higher first' },
-            version: { type: 'integer', description: 'Incremented by the server on every change' },
-            createdAt: { type: 'integer' },
-            updatedAt: { type: 'integer', description: 'Server time (ms) of the last change; use as the sync cursor' },
-          },
+          allOf: [
+            ref('NoteContent'),
+            {
+              type: 'object',
+              required: ['id', 'pinned', 'archived', 'trashedAt', 'position', 'version', 'createdAt', 'updatedAt'],
+              properties: {
+                id: { type: 'string', format: 'uuid' },
+                pinned: { type: 'boolean' },
+                archived: { type: 'boolean' },
+                trashedAt: { type: ['integer', 'null'], description: 'ms since epoch; null = not in trash' },
+                position: { type: 'number', description: 'Sort key, higher first' },
+                version: { type: 'integer', description: 'Incremented by the server on every change' },
+                createdAt: { type: 'integer' },
+                updatedAt: { type: 'integer', description: 'Server time (ms) of the last change; use as the sync cursor' },
+              },
+            },
+          ],
         },
         NoteWrite: {
+          allOf: [
+            ref('NoteContent'),
+            {
+              type: 'object',
+              required: ['pinned', 'archived', 'trashedAt', 'position', 'baseVersion'],
+              properties: {
+                pinned: { type: 'boolean' },
+                archived: { type: 'boolean' },
+                trashedAt: { type: ['integer', 'null'] },
+                position: { type: 'number' },
+                baseVersion: { type: 'integer', description: '0 to create; otherwise the version this edit is based on' },
+              },
+            },
+          ],
+        },
+        SearchResponse: {
           type: 'object',
-          required: ['ciphertext', 'iv', 'pinned', 'archived', 'trashedAt', 'position', 'baseVersion'],
+          required: ['results', 'available'],
           properties: {
-            ciphertext: b64,
-            iv: b64,
-            pinned: { type: 'boolean' },
-            archived: { type: 'boolean' },
-            trashedAt: { type: ['integer', 'null'] },
-            position: { type: 'number' },
-            baseVersion: { type: 'integer', description: '0 to create; otherwise the version this edit is based on' },
+            results: {
+              type: 'array',
+              description: 'Notes closest in meaning to the query, best first; only notes above the server’s similarity threshold',
+              items: {
+                type: 'object',
+                required: ['id', 'score'],
+                properties: {
+                  id: { type: 'string', format: 'uuid' },
+                  score: { type: 'number', description: 'Cosine similarity, higher is closer' },
+                },
+              },
+            },
+            available: {
+              type: 'boolean',
+              description: 'False (with no results and status 200) when this deployment has no Workers AI binding or Workers AI failed just now',
+            },
           },
         },
         Conflict: {
@@ -155,12 +177,6 @@ export function openApiSpec(origin: string) {
         get: {
           summary: 'Who the token belongs to and what it may do',
           responses: { 200: json(ref('Me')), 401: error('Missing, unknown, revoked or expired token') },
-        },
-      },
-      '/vault': {
-        get: {
-          summary: 'Wrapped data key and KDF parameters, needed to unlock with the passphrase',
-          responses: { 200: json(ref('Vault')), 404: error('The user has not set up NoteFlare yet') },
         },
       },
       '/notes': {
@@ -229,51 +245,78 @@ export function openApiSpec(origin: string) {
           responses: { 200: { description: 'Created ids and skipped (already existing) ids' }, 403: error('Read-only token') },
         },
       },
-      '/backups': {
-        get: {
-          summary: 'Daily encrypted backups saved by the server, newest first (empty without attachment storage)',
-          responses: {
-            200: json({
+      '/posts': {
+        post: {
+          summary: 'Save a shared Instagram, Facebook, TikTok or Threads post as a note. Requires a write token.',
+          description:
+            'The server reads the link’s public preview (caption, author, image) and saves an ordinary note labelled `Posts` and the platform. ' +
+            'The body is the caption, the image and a final `[Original post](link)` line. If the preview cannot be read, the link is still saved. ' +
+            'Saving a post that is already in your notes (and not in the trash) returns that note with 200.',
+          requestBody: {
+            required: true,
+            ...json({
               type: 'object',
+              required: ['url'],
               properties: {
-                backups: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: { date: { type: 'string', format: 'date' }, size: { type: 'integer' } },
-                  },
-                },
+                url: { type: 'string', maxLength: 2048, description: 'https link to a post on instagram.com, facebook.com, fb.watch, tiktok.com or threads.net / threads.com' },
+                text: { type: 'string', maxLength: 10000, description: 'Used as the caption when the page has none (an iOS share sheet sends it with the link)' },
               },
             }),
           },
+          responses: {
+            200: { description: 'This post was already saved; the existing note', ...json({ allOf: [ref('Note'), { type: 'object', required: ['created'], properties: { created: { const: false } } }] }) },
+            201: { description: 'Saved as a new note', ...json({ allOf: [ref('Note'), { type: 'object', required: ['created'], properties: { created: { const: true } } }] }) },
+            400: error('Not JSON, or `unsupported_url`: not an https link on a supported platform (nothing was fetched)'),
+            403: error('Read-only token'),
+          },
         },
       },
-      '/backups/{date}': {
+      '/search': {
         get: {
-          summary: 'One backup: the same encrypted JSON file the app exports',
-          parameters: [{ name: 'date', in: 'path', required: true, schema: { type: 'string', format: 'date' } }],
+          summary: 'Find notes by meaning (any language Workers AI’s multilingual embedding model reads)',
+          description:
+            'Each note’s title and body are embedded with Workers AI (`@cf/baai/bge-m3`) after it is saved, and a query is embedded the same way and ranked by similarity. ' +
+            'This sends note text and queries to Cloudflare Workers AI. Notes in the trash never match. ' +
+            'Notes that are not embedded yet (older notes, imports) are embedded a few at a time by each search; see `POST /search/reindex`.',
+          parameters: [
+            { name: 'q', in: 'query', required: true, schema: { type: 'string', minLength: 1, maxLength: 500 } },
+            { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } },
+          ],
+          responses: { 200: json(ref('SearchResponse')), 400: error('Missing, empty or too long `q`, or a bad `limit`') },
+        },
+      },
+      '/search/reindex': {
+        post: {
+          summary: 'Embed the next batch (up to 20) of notes that are not searchable by meaning yet. Requires a write token.',
+          description: 'Call again until `remaining` is 0. Send `{}` as JSON. With no Workers AI binding, or when it fails, answers `available: false` with status 200.',
+          requestBody: { required: false, ...json({ type: 'object' }) },
           responses: {
-            200: { description: 'The backup file', content: { 'application/json': { schema: { type: 'object' } } } },
-            400: error('Not a YYYY-MM-DD date'),
-            404: error('No backup for that day'),
-            501: error('This deployment has no attachment storage'),
+            200: json({
+              type: 'object',
+              required: ['indexed', 'remaining', 'available'],
+              properties: { indexed: { type: 'integer' }, remaining: { type: 'integer' }, available: { type: 'boolean' } },
+            }),
+            403: error('Read-only token'),
           },
         },
       },
       '/blobs/{id}': {
         get: {
-          summary: 'An encrypted attachment (image or file): iv || AES-GCM ciphertext, AAD "blob:<id>"',
+          summary: 'An attachment. An image is served with its type; any other file as a download (application/octet-stream).',
           parameters: [id],
           responses: {
-            200: { description: 'The encrypted attachment', content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } },
+            200: {
+              description: 'The image, or the file as a download',
+              content: Object.fromEntries([...imageTypes, 'application/octet-stream'].map((t) => [t, { schema: { type: 'string', format: 'binary' } }])),
+            },
             404: error('No such attachment'),
             501: error('This deployment has no attachment storage'),
           },
         },
         put: {
-          summary: 'Store an encrypted attachment (at most 10 MB before encryption). Requires a write token.',
-          parameters: [id],
-          requestBody: { required: true, content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } },
+          summary: 'Store an attachment (at most 10 MB). Requires a write token. For a file that is not an image, send its name in X-File-Name (percent-encoded).',
+          parameters: [id, { name: 'X-File-Name', in: 'header', required: false, schema: { type: 'string' } }],
+          requestBody: { required: true, content: Object.fromEntries([...imageTypes, 'application/octet-stream'].map((t) => [t, { schema: { type: 'string', format: 'binary' } }])) },
           responses: {
             201: { description: 'Stored' },
             403: error('Read-only token'),

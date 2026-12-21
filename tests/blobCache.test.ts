@@ -3,55 +3,48 @@ import { describe, expect, it } from 'vitest'
 import { ApiError } from '../src/lib/api'
 import { deleteAttachments, loadImage } from '../src/lib/attachments'
 import { createBlobCache } from '../src/lib/blobCache'
-import { createVault, encryptBlob } from '../src/lib/crypto'
 
 const ID_A = '11111111-2222-4333-8444-555555555555'
 let n = 0
 const fresh = (maxFullBytes?: number) => createBlobCache(`blobs-test-${n++}`, { maxFullBytes })
-const blob = (size: number, fill = 1) => new Uint8Array(size).fill(fill)
+const blob = (size: number, fill = 1) => ({ bytes: new Uint8Array(size).fill(fill), type: 'image/png' })
 const text = (b: Uint8Array) => new TextDecoder().decode(b)
 
 describe('on-device attachment cache', () => {
-  it('serves a cached image without a request, also offline, and holds only ciphertext', async () => {
-    const { dek } = await createVault('passphrase')
+  it('serves a cached image without a request, also offline', async () => {
     const cache = fresh()
-    const encrypted = await encryptBlob(dek, ID_A, new TextEncoder().encode('PNG-secret'), 'image/png')
+    const image = { bytes: new TextEncoder().encode('PNG-data'), type: 'image/png' }
     let requests = 0
     const online = {
       getBlob: async () => {
         requests++
-        return encrypted
+        return image
       },
       online: () => true,
       cache,
     }
     const offline = { getBlob: () => Promise.reject(new TypeError('Failed to fetch')), online: () => false, cache }
 
-    await expect(loadImage(dek, ID_A, offline)).rejects.toMatchObject({ reason: 'offline' })
-    expect(text((await loadImage(dek, ID_A, online)).bytes)).toBe('PNG-secret')
+    await expect(loadImage(ID_A, offline)).rejects.toMatchObject({ reason: 'offline' })
+    expect(text((await loadImage(ID_A, online)).bytes)).toBe('PNG-data')
     expect(requests).toBe(1)
-    expect(text((await loadImage(dek, ID_A, online)).bytes)).toBe('PNG-secret')
+    expect(text((await loadImage(ID_A, online)).bytes)).toBe('PNG-data')
     expect(requests).toBe(1)
-    expect(text((await loadImage(dek, ID_A, offline)).bytes)).toBe('PNG-secret')
+    expect(text((await loadImage(ID_A, offline)).bytes)).toBe('PNG-data')
+    expect(await cache.get(ID_A)).toEqual(image)
+  })
 
-    const kept = (await cache.get(ID_A))!
-    expect([...kept]).toEqual([...encrypted])
-    expect(text(kept)).not.toContain('secret')
-  }, 30_000)
-
-  it('does not keep what it cannot decrypt, and replaces a damaged copy', async () => {
-    const { dek } = await createVault('passphrase')
-    const other = (await createVault('another passphrase entirely')).dek
+  it('does not keep what is not an image, and replaces a damaged copy', async () => {
     const cache = fresh()
-    const foreign = await encryptBlob(other, ID_A, blob(4), 'image/png')
-    await expect(loadImage(dek, ID_A, { getBlob: async () => foreign, online: () => true, cache })).rejects.toMatchObject({ reason: 'undecryptable' })
+    const html = { bytes: new TextEncoder().encode('<html>'), type: 'text/html' }
+    await expect(loadImage(ID_A, { getBlob: async () => html, online: () => true, cache })).rejects.toMatchObject({ reason: 'invalid' })
     expect(await cache.get(ID_A)).toBeNull()
 
-    await cache.put(ID_A, foreign, 'full')
-    const good = await encryptBlob(dek, ID_A, blob(4), 'image/png')
-    await loadImage(dek, ID_A, { getBlob: async () => good, online: () => true, cache })
-    expect([...(await cache.get(ID_A))!]).toEqual([...good])
-  }, 60_000)
+    await cache.put(ID_A, html, 'full')
+    const good = { bytes: new TextEncoder().encode('PNG'), type: 'image/png' }
+    await loadImage(ID_A, { getBlob: async () => good, online: () => true, cache })
+    expect(await cache.get(ID_A)).toEqual(good)
+  })
 
   it('evicts the least recently used full images past the cap and always keeps thumbnails', async () => {
     const cache = fresh(100)
@@ -75,8 +68,8 @@ describe('on-device attachment cache', () => {
     expect(await cache.get('d')).not.toBeNull()
 
     // Thumbnails are over the cap on their own and were never touched.
-    expect((await cache.get('thumb-1'))?.byteLength).toBe(60)
-    expect((await cache.get('thumb-2'))?.byteLength).toBe(60)
+    expect((await cache.get('thumb-1'))?.bytes.byteLength).toBe(60)
+    expect((await cache.get('thumb-2'))?.bytes.byteLength).toBe(60)
   })
 
   it('forgets deleted attachments, and everything on sign-out', async () => {

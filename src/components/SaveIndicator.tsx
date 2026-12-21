@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CloudAlert, CloudOff, KeyRound, LockKeyhole } from 'lucide-react'
+import { Cloud, CloudAlert, CloudOff, KeyRound } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { dateLocale, useI18n } from '@/i18n'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -31,8 +31,8 @@ export function useSyncLabel(status: SyncStatus): string {
   if (!status.online) return status.pending ? t('save.offlinePending', { n: status.pending }) : t('save.offline')
   if (status.serverError) return status.pending ? t('save.serverErrorPending', { n: status.pending }) : t('save.serverError')
   if (status.syncing) return t('save.syncing')
-  if (status.pending) return t('save.encrypting')
-  if (status.lastSyncedAt === null) return t('save.e2e')
+  if (status.pending) return t('save.saving')
+  if (status.lastSyncedAt === null) return t('save.ready')
   const minutes = Math.floor(Math.max(0, now - status.lastSyncedAt) / MINUTE)
   if (minutes < 1) return t('save.syncedNow')
   if (minutes < 60) return t('save.syncedMin', { n: minutes })
@@ -40,7 +40,7 @@ export function useSyncLabel(status: SyncStatus): string {
 }
 
 /**
- * Sync state in the header. The lock breathes while encrypting and pushing and
+ * Sync state in the header. The cloud breathes while saving and pushing and
  * sparks when everything is saved; offline, expired-session and server-error
  * states take over when they apply. Clicking it syncs now.
  */
@@ -121,14 +121,14 @@ export function SaveIndicator({ status, onSignIn, onSync }: Props) {
         className="flex h-9 items-center gap-2 rounded-full px-2 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
       >
         <span className="relative grid size-5 place-items-center">
-          <LockKeyhole className={cn('size-4', busy && 'breathe text-flare')} />
+          <Cloud className={cn('size-4', busy && 'breathe text-flare')} />
           {justSaved && (
             <svg viewBox="0 0 12 12" className="glint absolute -top-1 -end-1.5 size-3 text-flare" aria-hidden>
               <path d="M6 0c.4 2.4 1.6 3.6 6 6-4.4 2.4-5.6 3.6-6 6-.4-2.4-1.6-3.6-6-6 4.4-2.4 5.6-3.6 6-6z" fill="currentColor" />
             </svg>
           )}
         </span>
-        <span className="max-md:sr-only">{justSaved ? t('save.saved') : label}</span>
+        <span>{justSaved ? t('save.saved') : label}</span>
       </button>
     </Tooltip>
   )

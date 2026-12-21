@@ -4,7 +4,7 @@
  * Markdown importer produces. Images are imported when the export contains the files
  * and image storage is on; audio is skipped.
  */
-import type { NoteColor } from './crypto'
+import type { NoteColor } from '../../shared/types'
 import { validDate, type ImportImage, type ParsedNote } from './importFiles'
 
 const MAX_LABEL = 40

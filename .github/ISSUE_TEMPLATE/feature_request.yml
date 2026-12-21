@@ -21,8 +21,8 @@ body:
   - type: textarea
     id: privacy
     attributes:
-      label: Does it affect encryption or what the server can see?
-      description: NoteFlare's server must never read note content. If the idea needs server-side processing of notes, say how it would work without that.
+      label: Does it affect what the server stores or can see?
+      description: This fork stores notes as plain text, so the server can read them. If the idea sends notes to another service or changes what is stored, say so.
   - type: checkboxes
     id: help
     attributes:

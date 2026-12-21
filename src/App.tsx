@@ -1,19 +1,13 @@
 import type { ReactNode } from 'react'
 import { Toaster } from '@/components/ui/sonner'
-import { VaultProvider, useVault } from '@/lib/vault'
+import { SessionProvider, useSession } from '@/lib/session'
 import { I18nProvider, useI18n } from '@/i18n'
-import { AccessSetupScreen, UnlockScreen } from '@/components/UnlockScreen'
-import { lazy, Suspense } from 'react'
-
-import { loadNotebook } from '@/lib/lazy'
-
-const DemoBanner = import.meta.env.VITE_DEMO === '1' ? lazy(() => import('@/lib/demo').then((m) => ({ default: m.DemoBanner }))) : null
-
-const Notebook = lazy(() => loadNotebook().then((m) => ({ default: m.Notebook })))
+import { AccessSetupScreen } from '@/components/AccessSetupScreen'
+import { Notebook } from '@/components/Notebook'
 
 function Gate() {
   const { t } = useI18n()
-  const { status, dek } = useVault()
+  const { status } = useSession()
 
   if (status === 'loading') return <Centered>{t('common.loading')}</Centered>
   if (status === 'unauthorized')
@@ -37,13 +31,7 @@ function Gate() {
     )
   if (status === 'error') return <Centered>{t('gate.serverError')}</Centered>
   if (status === 'offline-empty') return <Centered>{t('gate.offlineEmpty')}</Centered>
-  if (status === 'unlocked' && dek)
-    return (
-      <Suspense fallback={<Centered>{t('nb.decryptingNotes')}</Centered>}>
-        <Notebook dek={dek} />
-      </Suspense>
-    )
-  return <UnlockScreen />
+  return <Notebook />
 }
 
 function Centered({ children }: { children: ReactNode }) {
@@ -57,14 +45,9 @@ function Centered({ children }: { children: ReactNode }) {
 export default function App() {
   return (
     <I18nProvider>
-      {DemoBanner && (
-        <Suspense fallback={null}>
-          <DemoBanner />
-        </Suspense>
-      )}
-      <VaultProvider>
+      <SessionProvider>
         <Gate />
-      </VaultProvider>
+      </SessionProvider>
       <Toaster />
     </I18nProvider>
   )

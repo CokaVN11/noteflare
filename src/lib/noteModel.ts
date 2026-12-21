@@ -1,17 +1,7 @@
-import type { EncryptedNote } from '../../shared/types'
-import { notePayload, type NotePayload } from './crypto'
+import type { NoteContent, NoteRecord } from '../../shared/types'
 
-export interface Note extends NotePayload {
-  id: string
-  pinned: boolean
-  archived: boolean
-  trashedAt: number | null
-  position: number
-  /** Server version (0 = never saved). */
-  version: number
-  createdAt: number
-  updatedAt: number
-}
+/** A note. `version` is the server version (0 = never saved). */
+export type Note = NoteRecord
 
 export type NotePatch = Partial<Omit<Note, 'id' | 'version' | 'createdAt' | 'updatedAt'>>
 
@@ -50,13 +40,8 @@ export function isEmptyNote(n: Pick<Note, 'title' | 'body'>) {
   return !n.title.trim() && !n.body.trim()
 }
 
-/** The part of a note that is encrypted. */
-export function toPayload(n: Note): NotePayload {
-  return notePayload(n)
-}
-
 /** True when what the note says changed (not its pin, place or trash state). */
-export function contentChanged(a: NotePayload, b: NotePayload) {
+export function contentChanged(a: NoteContent, b: NoteContent) {
   return (
     a.title !== b.title ||
     a.body !== b.body ||
@@ -79,22 +64,6 @@ export function sameContent(a: Note, b: Note) {
     a.archived === b.archived &&
     !!a.trashedAt === !!b.trashedAt
   )
-}
-
-/** Cache row for a note whose ciphertext has just been produced locally. */
-export function localRow(n: Note, ciphertext: string, iv: string): EncryptedNote {
-  return {
-    id: n.id,
-    ciphertext,
-    iv,
-    pinned: n.pinned,
-    archived: n.archived,
-    trashedAt: n.trashedAt,
-    position: n.position,
-    version: n.version,
-    createdAt: n.createdAt,
-    updatedAt: n.updatedAt,
-  }
 }
 
 /** Toggle the `index`-th task checkbox in Markdown (ignoring fenced code). */

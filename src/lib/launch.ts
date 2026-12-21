@@ -7,9 +7,9 @@
  * - `/?note=<id>`                   a reminder notification was clicked (or the service worker says so)
  *
  * With `launch_handler: focus-existing`, an installed NoteFlare that's already open is
- * focused instead of reloaded (which would lock it again) and the launch arrives through
+ * focused instead of reloaded and the launch arrives through
  * `window.launchQueue`. Elsewhere it arrives as URL parameters on a normal page load.
- * Actions wait here until the notebook is unlocked and ready to take them.
+ * Actions wait here until the notebook is ready to take them.
  */
 export type LaunchAction =
   | { kind: 'new' }
@@ -85,7 +85,7 @@ export function setupLaunch() {
   })
 }
 
-/** The notebook calls this once it's unlocked; queued launches are handed over right away. */
+/** The notebook calls this once it's ready; queued launches are handed over right away. */
 export function onLaunch(fn: (a: LaunchAction) => void) {
   consumer = fn
   for (const a of pending.splice(0)) fn(a)

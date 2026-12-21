@@ -14,7 +14,7 @@
   "assets": {
     "directory": "./dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/s/*"]
+    "run_worker_first": ["/api/*"]
   },
 
   "d1_databases": [
@@ -27,7 +27,12 @@
     }
   ],
 
-  // Optional: encrypted attachments. Uncomment to let notes carry images and files; the
+  // Workers AI turns each note into a vector so search can match meaning, not just words
+  // (model @cf/baai/bge-m3, multilingual). Note text is sent to Cloudflare Workers AI for this.
+  // Remove the binding to turn it off: search then matches text only. Free allowance: 10,000 neurons/day.
+  "ai": { "binding": "AI" },
+
+  // Optional: attachments. Uncomment to let notes carry images and files; the
   // first deploy creates the bucket. R2 must be enabled on your Cloudflare account
   // (free for the first 10 GB, but it asks for a payment method), which is why it is off by default.
   // "r2_buckets": [{ "binding": "ATTACHMENTS", "bucket_name": "noteflare-attachments" }],
@@ -51,11 +56,12 @@
     "ACCESS_AUD": "todo",
     // Optional second lock on top of the Access policy: emails or "@domain", comma-separated.
     "ALLOWED_EMAILS": "",
-    // Where to look for new releases ("owner/repo"). Use your fork, or "off" to disable.
-    "UPDATE_CHECK_REPO": "homielab/noteflare"
+    // Where to look for new releases ("owner/repo"), or "off". Off here: this copy stores notes as plain
+    // text, and the original NoteFlare releases still encrypt them, so taking one would undo that.
+    "UPDATE_CHECK_REPO": "off"
   },
 
-  // Daily: empty the trash (notes trashed more than 30 days ago) and save backups.
+  // Daily: empty the trash (notes trashed more than 30 days ago).
   // Every 5 minutes: send reminder notifications to devices that turned them on; one
   // indexed query when nothing is due (288 runs a day, well inside the free plan).
   "triggers": { "crons": ["17 3 * * *", "*/5 * * * *"] },

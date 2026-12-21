@@ -1,24 +1,23 @@
 /**
  * NoteFlareClient — talk to a NoteFlare server from Node, Deno, Bun, browsers
- * and extensions. Notes are encrypted and decrypted here, on the client: the
- * token only lets you fetch ciphertext, and `unlock()` with the user's
- * passphrase is what makes it readable.
+ * and extensions. Notes are plain JSON: a token is all you need to read and
+ * write them.
  */
-import {
-  decryptBlob,
-  type AttachmentFile,
-  decryptNote,
-  encryptBlob,
-  encryptNote,
-  NOTE_COLORS,
-  notePayload,
-  unlockWithPassphrase,
-  unlockWithRecovery,
-  type NoteColor,
-  type NotePayload,
-} from './crypto.js'
 import { mergeNotes, type MergeSide } from './merge.js'
-import { ATTACHMENT_TYPES, MAX_ATTACHMENT_BYTES, type EncryptedNote, type MeResponse, type PutNoteBody, type VaultRecord } from './protocol.js'
+import {
+  ATTACHMENT_TYPES,
+  MAX_ATTACHMENT_BYTES,
+  NOTE_COLORS,
+  NOTE_LIMITS,
+  type MeResponse,
+  type NoteColor,
+  type NoteRecord,
+  type PutNoteBody,
+  type ReindexResponse,
+  type SavePostBody,
+  type SavePostResponse,
+  type SearchResponse,
+} from './protocol.js'
 import { noteMatches, searchTerms } from './search.js'
 
 export interface ClientOptions {
@@ -32,18 +31,8 @@ export interface ClientOptions {
   fetch?: typeof fetch
 }
 
-/** A decrypted note. */
-export interface Note extends NotePayload {
-  id: string
-  pinned: boolean
-  archived: boolean
-  /** ms since epoch, or null when not in the trash. */
-  trashedAt: number | null
-  position: number
-  version: number
-  createdAt: number
-  updatedAt: number
-}
+/** A note. `trashedAt` is ms since epoch, or null when the note is not in the trash. */
+export type Note = NoteRecord
 
 /** Fields you can set when creating or editing a note. */
 export interface NoteInput {
@@ -51,6 +40,7 @@ export interface NoteInput {
   body?: string
   color?: NoteColor
   labels?: string[]
+  /** When to remind (ms since epoch); `null` clears a reminder on update. */
   reminder?: number | null
   pinned?: boolean
   archived?: boolean
@@ -98,7 +88,6 @@ const VERSIONS_KEPT = 8
 export class NoteFlareClient {
   private readonly base: string
   private readonly doFetch: typeof fetch
-  private key: CryptoKey | null = null
   /** Recent server copies of each note, by version: common ancestors for three-way merges. */
   private readonly seen = new Map<string, Map<number, Note>>()
 
@@ -114,35 +103,12 @@ export class NoteFlareClient {
     return this.request('GET', '/me')
   }
 
-  /** Derive the key from the passphrase (Argon2id; takes ~0.5–2 s) and keep it in memory. */
-  async unlock(passphrase: string): Promise<void> {
-    const vault = await this.request<VaultRecord>('GET', '/vault')
-    this.key = await unlockWithPassphrase(vault, passphrase)
-  }
-
-  /** Unlock with the recovery code instead of the passphrase. */
-  async unlockWithRecoveryCode(code: string): Promise<void> {
-    const vault = await this.request<VaultRecord>('GET', '/vault')
-    this.key = await unlockWithRecovery(vault, code)
-  }
-
-  /** Forget the key. */
-  lock(): void {
-    this.key = null
-    this.seen.clear()
-  }
-
-  get unlocked(): boolean {
-    return this.key !== null
-  }
-
   // ------------------------------------------------------------ reading
 
   /** All notes, newest position first. Archived and trashed notes are left out unless asked for. */
   async list(opts: ListOptions = {}): Promise<Note[]> {
     const terms = searchTerms(opts.query ?? '')
-    const rows = await this.request<EncryptedNote[]>('GET', '/notes?since=0')
-    const notes = await Promise.all(rows.map((r) => this.decrypt(r)))
+    const notes = (await this.request<Note[]>('GET', '/notes?since=0')).map((n) => this.remember(n))
     return notes
       .filter((n) => (opts.trashed ? true : !n.trashedAt))
       .filter((n) => (opts.archived || n.trashedAt ? true : !n.archived))
@@ -152,7 +118,7 @@ export class NoteFlareClient {
   }
 
   async get(id: string): Promise<Note> {
-    return this.decrypt(await this.request<EncryptedNote>('GET', `/notes/${id}`))
+    return this.remember(await this.request<Note>('GET', `/notes/${id}`))
   }
 
   /**
@@ -160,14 +126,32 @@ export class NoteFlareClient {
    * cursor to use next. Use `ids()` now and then to notice notes deleted elsewhere.
    */
   async changes(cursor = 0): Promise<{ notes: Note[]; cursor: number }> {
-    const rows = await this.request<EncryptedNote[]>('GET', `/notes?since=${cursor}`)
-    const notes = await Promise.all(rows.map((r) => this.decrypt(r)))
-    return { notes, cursor: rows.reduce((max, r) => Math.max(max, r.updatedAt), cursor) }
+    const notes = (await this.request<Note[]>('GET', `/notes?since=${cursor}`)).map((n) => this.remember(n))
+    return { notes, cursor: notes.reduce((max, n) => Math.max(max, n.updatedAt), cursor) }
   }
 
   /** Ids and versions of every note that exists on the server. */
   ids(): Promise<{ id: string; version: number }[]> {
     return this.request('GET', '/notes/index')
+  }
+
+  // ------------------------------------------------------------ search
+
+  /**
+   * Find notes by meaning, not only by words (any language Workers AI's multilingual model reads,
+   * Vietnamese included). Returns note ids with a similarity score, best first, never notes in the
+   * trash. `available: false` means this server has no Workers AI or it failed just now: the call
+   * still succeeds, with no results, so fall back to matching the text of `list()` yourself.
+   * Notes written before the server had Workers AI become searchable a few at a time, or all at once with `reindexSearch()`.
+   */
+  search(query: string, opts: { limit?: number } = {}): Promise<SearchResponse> {
+    const limit = opts.limit === undefined ? '' : `&limit=${opts.limit}`
+    return this.request('GET', `/search?q=${encodeURIComponent(query)}${limit}`)
+  }
+
+  /** Make the next batch of notes searchable by meaning. Call again until `remaining` is 0. Needs a write token. */
+  reindexSearch(): Promise<ReindexResponse> {
+    return this.request('POST', '/search/reindex', {})
   }
 
   // ------------------------------------------------------------ writing
@@ -203,10 +187,7 @@ export class NoteFlareClient {
     for (let attempt = 1; ; attempt++) {
       const current = await this.get(id)
       const patch = typeof change === 'function' ? change(current) : change
-      const patchClean: Partial<Note> = {
-        ...patch,
-        reminder: patch.reminder === null ? undefined : patch.reminder,
-      }
+      const patchClean: Partial<Note> = { ...patch, reminder: patch.reminder === null ? undefined : patch.reminder }
       const next: Note = { ...current, ...definedOnly(patchClean) }
       if (patch.reminder === null) delete next.reminder
       // An imported note shows its original edit date until its content changes here.
@@ -218,6 +199,18 @@ export class NoteFlareClient {
         if (!(err instanceof NoteFlareError && err.status === 409) || attempt >= MAX_ATTEMPTS) throw err
       }
     }
+  }
+
+  /**
+   * Save a shared Instagram, Facebook, TikTok or Threads post as a note labelled
+   * "Posts". `text` becomes the caption when the page has none. A post that is
+   * already saved is returned with `created: false`. Throws NoteFlareError
+   * `unsupported_url` (status 400) for any other link.
+   */
+  async savePost(url: string, text?: string): Promise<Note & { created: boolean }> {
+    const body: SavePostBody = { url, ...(text ? { text } : {}) }
+    const { created, ...note } = await this.request<SavePostResponse>('POST', '/posts', body)
+    return { ...this.remember(note), created }
   }
 
   /** Add lines to the end of a note's body. */
@@ -239,10 +232,10 @@ export class NoteFlareClient {
         return await this.push(mine, mine.version)
       } catch (err) {
         if (!(err instanceof NoteFlareError && err.status === 409) || attempt >= MAX_ATTEMPTS) throw err
-        // The version this edit started from must be looked up before decrypting
-        // theirs, which records a newer version.
+        // The version this edit started from must be looked up before recording
+        // theirs, which adds a newer version.
         const base = this.seen.get(note.id)?.get(mine.version)
-        const theirs = await this.decrypt((err.body as { current: EncryptedNote }).current)
+        const theirs = this.remember((err.body as { current: Note }).current)
         const merged = base ? mergeNotes(side(base), side(mine), side(theirs)) : null
         if (!merged) throw new ConflictError(mine, theirs)
         mine = { ...theirs, ...merged } // now based on theirs; retry on top of it
@@ -272,35 +265,36 @@ export class NoteFlareClient {
   // ------------------------------------------------------------ attachments
 
   /**
-   * Encrypt and upload an image. Returns its id and the Markdown that shows it in a note.
+   * Upload an image. Returns its id and the Markdown that shows it in a note.
    * Needs a deployment with attachment storage (`(await me()).attachments`).
    */
   async uploadAttachment(bytes: Uint8Array, type: string, alt = 'image'): Promise<{ id: string; markdown: string }> {
     if (!(ATTACHMENT_TYPES as readonly string[]).includes(type)) throw new TypeError(`Unsupported image type "${type}"`)
     if (bytes.length > MAX_ATTACHMENT_BYTES) throw new TypeError(`An attachment can be at most ${MAX_ATTACHMENT_BYTES} bytes`)
     const id = crypto.randomUUID()
-    await this.requestRaw('PUT', `/blobs/${id}`, await encryptBlob(this.requireKey(), id, bytes, type))
+    await this.requestRaw('PUT', `/blobs/${id}`, bytes as Uint8Array<ArrayBuffer>, type)
     return { id, markdown: `![${alt.replace(/[[\]\n\r]/g, ' ')}](/api/blobs/${id})` }
   }
 
   /**
-   * Encrypt and upload a file of any type. Its name and MIME type are stored inside the
-   * ciphertext; the returned Markdown is a link the app shows as a download chip.
+   * Upload a file of any type. The server keeps its name and MIME type; the returned Markdown is
+   * a link the app shows as a download chip. Needs a deployment with attachment storage.
    */
   async uploadFile(bytes: Uint8Array, name: string, type = 'application/octet-stream'): Promise<{ id: string; markdown: string }> {
     if (bytes.length > MAX_ATTACHMENT_BYTES) throw new TypeError(`An attachment can be at most ${MAX_ATTACHMENT_BYTES} bytes`)
     const id = crypto.randomUUID()
-    await this.requestRaw('PUT', `/blobs/${id}`, await encryptBlob(this.requireKey(), id, bytes, type, name))
+    await this.requestRaw('PUT', `/blobs/${id}`, bytes as Uint8Array<ArrayBuffer>, type, name)
     return { id, markdown: `[${name.replace(/[[\]\n\r]/g, ' ').trim() || 'file'}](/api/blobs/${id})` }
   }
 
-  /**
-   * Download and decrypt an attachment a note refers to as `/api/blobs/<id>`. `type` is an
-   * accepted image type or "application/octet-stream"; `file` is set for a stored file.
-   */
-  async getAttachment(id: string): Promise<{ bytes: Uint8Array; type: string; file?: AttachmentFile }> {
+  /** Download an attachment a note refers to as `/api/blobs/<id>`. `type` is an image type or "application/octet-stream". */
+  async getAttachment(id: string): Promise<{ bytes: Uint8Array; type: string }> {
     const res = await this.requestRaw('GET', `/blobs/${id}`)
-    return decryptBlob(this.requireKey(), id, new Uint8Array(await res.arrayBuffer()))
+    const type = res.headers.get('Content-Type')?.split(';')[0].trim() ?? ''
+    return {
+      bytes: new Uint8Array(await res.arrayBuffer()),
+      type: (ATTACHMENT_TYPES as readonly string[]).includes(type) ? type : 'application/octet-stream',
+    }
   }
 
   async deleteAttachment(id: string): Promise<void> {
@@ -321,50 +315,40 @@ export class NoteFlareClient {
   }
 
   private async push(note: Note, baseVersion: number): Promise<Note> {
-    const key = this.requireKey()
-    const { ciphertext, iv } = await encryptNote(key, note.id, notePayload(note))
     const body: PutNoteBody = {
-      ciphertext,
-      iv,
+      title: note.title,
+      body: note.body,
+      color: note.color,
+      labels: note.labels,
+      ...(note.reminder !== undefined ? { reminder: note.reminder } : {}),
+      ...(note.importedCreatedAt !== undefined ? { importedCreatedAt: note.importedCreatedAt } : {}),
+      ...(note.importedUpdatedAt !== undefined ? { importedUpdatedAt: note.importedUpdatedAt } : {}),
+      ...(note.extra && Object.keys(note.extra).length ? { extra: note.extra } : {}),
       pinned: note.pinned,
       archived: note.archived,
       trashedAt: note.trashedAt,
       position: note.position,
       baseVersion,
     }
-    const saved = await this.request<EncryptedNote>('PUT', `/notes/${note.id}`, body)
-    const result: Note = { ...note, version: saved.version, createdAt: saved.createdAt, updatedAt: saved.updatedAt }
-    this.remember(result)
-    return result
+    return this.remember(await this.request<Note>('PUT', `/notes/${note.id}`, body))
   }
 
-  private async decrypt(row: EncryptedNote): Promise<Note> {
-    const payload = await decryptNote(this.requireKey(), row.id, row.ciphertext, row.iv)
-    const { ciphertext: _c, iv: _i, ...meta } = row
-    const note: Note = { ...meta, ...payload }
-    this.remember(note)
-    return note
-  }
-
-  private remember(note: Note) {
+  private remember(note: Note): Note {
     let versions = this.seen.get(note.id)
     if (!versions) this.seen.set(note.id, (versions = new Map()))
     versions.set(note.version, note)
     if (versions.size > VERSIONS_KEPT) versions.delete(Math.min(...versions.keys()))
-  }
-
-  private requireKey(): CryptoKey {
-    if (!this.key) throw new NoteFlareError(0, 'locked', 'Call unlock(passphrase) before reading or writing notes')
-    return this.key
+    return note
   }
 
   /** Binary request, for attachments. */
-  private async requestRaw(method: string, path: string, body?: Uint8Array<ArrayBuffer>): Promise<Response> {
+  private async requestRaw(method: string, path: string, body?: Uint8Array<ArrayBuffer>, type?: string, fileName?: string): Promise<Response> {
     const res = await this.doFetch(this.base + path, {
       method,
       headers: {
         Authorization: `Bearer ${this.opts.token}`,
-        ...(body ? { 'Content-Type': 'application/octet-stream' } : {}),
+        ...(body && type ? { 'Content-Type': type } : {}),
+        ...(body && fileName ? { 'X-File-Name': encodeURIComponent(fileName) } : {}),
         ...this.opts.headers,
       },
       body,
@@ -415,11 +399,11 @@ function definedOnly<T extends object>(patch: T): Partial<T> {
 }
 
 function validate(n: Note) {
+  if (typeof n.title !== 'string' || n.title.length > NOTE_LIMITS.title) throw new TypeError(`title must be text of at most ${NOTE_LIMITS.title} characters`)
+  if (typeof n.body !== 'string' || n.body.length > NOTE_LIMITS.body) throw new TypeError(`body must be text of at most ${NOTE_LIMITS.body} characters`)
   if (!NOTE_COLORS.includes(n.color)) throw new TypeError(`Unknown color "${n.color}". Use one of: ${NOTE_COLORS.join(', ')}`)
   if (!Array.isArray(n.labels) || n.labels.some((l) => typeof l !== 'string')) throw new TypeError('labels must be strings')
-  if (n.reminder !== undefined && (!Number.isFinite(n.reminder) || !Number.isInteger(n.reminder) || n.reminder <= 0)) {
-    throw new TypeError('reminder must be a timestamp in ms')
-  }
+  if (n.reminder !== undefined && (!Number.isInteger(n.reminder) || n.reminder <= 0)) throw new TypeError('reminder must be a timestamp in ms')
 }
 
 function side(n: Note): MergeSide {
@@ -439,7 +423,7 @@ function side(n: Note): MergeSide {
   }
 }
 
-function contentChanged(a: NotePayload, b: NotePayload) {
+function contentChanged(a: Note, b: Note) {
   return (
     a.title !== b.title ||
     a.body !== b.body ||

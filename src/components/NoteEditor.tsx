@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { Link2, ListChecks, Network, Paperclip, SquareCode } from 'lucide-react'
+import { Link2, ListChecks, Paperclip, SquareCode, SquarePen } from 'lucide-react'
 import { toast } from 'sonner'
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Segmented } from '@/components/ui/segmented'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -9,31 +8,34 @@ import { continueList, inCodeBlock, indentLines, toggleChecklist, toggleCodeBloc
 import { fencePasted, planPaste } from '@/lib/paste'
 import { isEmptyNote, toggleTask, type Note, type NotePatch } from '@/lib/notes'
 import { contentChanged } from '@/lib/noteModel'
-import { noteDates } from '@/lib/crypto'
-import { supportsViewTransitions, VT_CLASS } from '@/lib/motion'
+import { noteDates } from '../../shared/types'
 import { dateLocale, useI18n } from '@/i18n'
 import { noteLinkText } from '@/lib/noteLinks'
 import { NoteMarkdown } from './NoteMarkdown'
-import { NoteActions, PinButton } from './NoteActions'
-import { ReminderMenu } from './ReminderMenu'
+import { NoteMenu, PinButton } from './NoteActions'
 import { LabelMenu } from './LabelMenu'
+import { ReminderMenu } from './ReminderMenu'
 import { ImagePlaceholder } from './ImagePlaceholder'
-import { colorVar } from './noteColors'
+import { BackButton, TopBar } from './TopBar'
 import { AttachmentError, uploadAttachment, useAttachments } from '@/lib/attachments'
 
 interface Props {
   note: Note | null
-  /** View-transition name shared with the card/button that opened the editor, so it grows out of it. */
-  transitionName?: string
   allLabels: string[]
   noteLinks: ReadonlyMap<string, Note>
   backlinks?: ReadonlyMap<string, string>
   onFollow: (draft: Note, id: string) => void
   onGraph: (draft: Note) => void
-  /** 'saving' while a change is being encrypted/pushed; 'local' when offline and saved only on this device. */
+  /** 'saving' while a change is being pushed; 'local' when offline and saved only on this device. */
   saveState: 'saving' | 'local' | 'idle'
   onSave: (note: Note) => void
-  onClose: (note: Note) => void
+  /** Every edit, including the ones onSave skips (a new note that is still empty), so the owner closes the latest copy. */
+  onDraft: (note: Note) => void
+  /** This note is done: it was trashed, archived or restored, or Ctrl+Enter was pressed. */
+  onClose: () => void
+  onNew: () => void
+  /** Set where the editor fills the screen: the way back to the list. */
+  back?: { label: string; onBack: () => void }
   onDeleteForever: (id: string) => void
   onDuplicate: (note: Note) => void
 }
@@ -41,13 +43,11 @@ interface Props {
 /** Existing notes with text open in reading mode; new and empty ones open for typing. */
 const opensInPreview = (note: Note | null) => !!note?.body && note.version > 0
 
-export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlinks, onFollow, onGraph, saveState, onSave, onClose, onDeleteForever, onDuplicate }: Props) {
+export function NoteEditor({ note, allLabels, noteLinks, backlinks, onFollow, onGraph, saveState, onSave, onDraft, onClose, onNew, back, onDeleteForever, onDuplicate }: Props) {
   const { t } = useI18n()
   const [draft, setDraft] = useState<Note | null>(note)
   const [preview, setPreview] = useState(() => opensInPreview(note))
-  // Take the opened note during render, not in an effect: the dialog must be in the
-  // DOM when the view transition captures the new state, or the backdrop isn't its
-  // own layer and the header and cards show through it while the editor opens.
+  // Take the opened note during render, not in an effect, so the first paint already shows it.
   const [linkSearch, setLinkSearch] = useState<{ from: number; to: number; query: string } | null>(null)
   const [draftId, setDraftId] = useState(note?.id)
   if (note?.id !== draftId) {
@@ -114,7 +114,7 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
     const mod = e.metaKey || e.ctrlKey
     if (mod && e.key === 'Enter') {
       e.preventDefault()
-      if (draft) onClose(draft)
+      if (draft) onClose()
       return
     }
     if (mod && e.shiftKey && e.key.toLowerCase() === 'l') {
@@ -138,16 +138,17 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
 
   if (!draft) return null
   const isNew = draft.version === 0
-  const morph = !!transitionName && supportsViewTransitions()
 
   const change = (patch: NotePatch, closeAfter = false) => {
     const prev = draftRef.current ?? draft
     const next = { ...prev, ...patch, updatedAt: Date.now() }
+    // An edit makes the imported modification date stale.
     if (contentChanged(prev, next)) delete next.importedUpdatedAt
     draftRef.current = next
     setDraft(next)
+    onDraft(next)
     if (!isNew || !isEmptyNote(next)) onSave(next)
-    if (closeAfter) onClose(next)
+    if (closeAfter) onClose()
   }
 
   const linkOptions = linkSearch ? [...noteLinks.values()]
@@ -165,7 +166,7 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
 
   const canAttach = !!attachments?.enabled && !draft.trashedAt
 
-  /** Encrypt and upload files, then put their Markdown at the cursor (or at the end, in reading mode). */
+  /** Upload files, then put their Markdown at the cursor (or at the end, in reading mode). */
   const addFiles = async (files: File[]) => {
     if (!attachments || !files.length) return
     const entries = files.map((file) => ({
@@ -181,7 +182,7 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
     for (const { file, key, preview, controller } of entries) {
       try {
         if (controller.signal.aborted) continue
-        const markdown = await uploadAttachment(attachments.dek, file, {
+        const markdown = await uploadAttachment(file, {
           signal: controller.signal,
           onProgress: (progress) => setUploads((list) => list.map((u) => (u.key === key ? { ...u, progress } : u))),
         })
@@ -218,37 +219,57 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
     saveState === 'local' ? t('ed.savedLocally') : saveState === 'saving' ? t('ed.saving') : isNew ? '' : t('ed.edited', { time: edited })
 
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose(draft)}>
-      <DialogContent
-        showClose={false}
-        aria-describedby={undefined}
-        className="paper max-w-2xl gap-0 rounded-2xl border-0 p-0 shadow-2xl max-sm:top-[var(--vvt,0px)] max-sm:flex max-sm:h-[var(--vvh,100dvh)] max-sm:max-h-none max-sm:w-full max-sm:max-w-none max-sm:translate-y-0 max-sm:flex-col max-sm:overflow-hidden max-sm:rounded-none max-sm:p-0 max-sm:pt-[env(safe-area-inset-top)]"
-        overlayStyle={morph ? { viewTransitionName: 'editor-backdrop' } : undefined}
-        style={{
-          background: colorVar(draft.color),
-          ...(morph
-            ? {
-                viewTransitionName: transitionName,
-                viewTransitionClass: VT_CLASS.editor,
-                // The view transition already morphs the dialog; drop the default zoom so they don't stack.
-                animation: 'none',
-              }
-            : null),
+    <section
+      aria-label={draft.title || t('ed.srTitle')}
+      className="flex h-full min-h-0 flex-col bg-surface"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && linkSearch) {
+          e.preventDefault()
+          setLinkSearch(null)
+        }
+      }}
+    >
+      <TopBar>
+        {back && <BackButton label={back.label} onBack={back.onBack} />}
+        <div className="ms-auto flex items-center gap-0.5">
+          <Segmented
+            className="me-1 shrink-0"
+            label={t('ed.mode')}
+            value={preview ? 'preview' : 'edit'}
+            onChange={edit}
+            options={[
+              { value: 'edit', label: t('ed.edit') },
+              { value: 'preview', label: t('ed.preview') },
+            ]}
+          />
+          <PinButton note={draft} onChange={(p) => change(p)} />
+          <NoteMenu
+            note={draft}
+            onChange={(p) => change(p, 'trashedAt' in p || 'archived' in p)}
+            onDeleteForever={() => onDeleteForever(draft.id)}
+            onGraph={!draft.trashedAt && noteLinks.has(draft.id) ? () => onGraph(draft) : undefined}
+            onDuplicate={() => onDuplicate(draft)}
+          />
+        </div>
+      </TopBar>
+
+      <div
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+        onDragOver={(e) => {
+          if (canAttach && Array.from(e.dataTransfer.types).includes('Files')) e.preventDefault()
         }}
-        onEscapeKeyDown={(e) => {
-          if (linkSearch) {
-            e.preventDefault()
-            setLinkSearch(null)
-          }
-        }}
-        onOpenAutoFocus={(e) => {
-          if (!isNew) e.preventDefault()
+        onDrop={(e) => {
+          // A dropped folder has no type and no bytes to read.
+          const files = Array.from(e.dataTransfer.files).filter((f) => f.type || f.size)
+          if (!canAttach || !files.length) return
+          e.preventDefault()
+          void addFiles(files)
         }}
       >
-        <DialogTitle className="sr-only">{draft.title || t('ed.srTitle')}</DialogTitle>
-        <DialogDescription className="sr-only">{t('ed.srDescription')}</DialogDescription>
-
-        <div className="flex items-start gap-2 px-5 pt-4">
+        <div className="mx-auto max-w-2xl px-5 pb-6 sm:px-8">
+          <p className="h-5 text-center text-xs text-muted-foreground" aria-live="polite">
+            {status}
+          </p>
           <input
             dir="auto"
             value={draft.title}
@@ -256,36 +277,17 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
             onKeyDown={(e) => {
               if (e.key !== 'Enter' || e.nativeEvent.isComposing) return
               e.preventDefault()
-              if (e.metaKey || e.ctrlKey) onClose(draft)
+              if (e.metaKey || e.ctrlKey) onClose()
               else edit('edit')
             }}
             placeholder={t('ed.title')}
             maxLength={300}
             enterKeyHint="next"
-            className="min-w-0 flex-1 bg-transparent py-1 text-lg font-semibold outline-none placeholder:text-muted-foreground"
+            autoFocus={isNew}
+            aria-label={t('ed.title')}
+            className="mt-1 mb-2 w-full min-w-0 bg-transparent py-1 text-[1.625rem] leading-tight font-bold outline-none placeholder:text-muted-foreground/60"
           />
-          <PinButton note={draft} onChange={(p) => change(p)} />
-          {/* Phones: Done sits at the top, where the thumb and the eye already are. */}
-          <Button variant="ghost" size="sm" className="-me-2 font-semibold sm:hidden" onClick={() => onClose(draft)}>
-            {t('ed.done')}
-          </Button>
-        </div>
 
-        {status && <p className="-mt-1 px-5 text-xs text-muted-foreground sm:hidden">{status}</p>}
-
-        <div
-          className="min-h-40 overflow-y-auto overscroll-contain px-5 py-2 max-sm:min-h-0 max-sm:flex-1 sm:max-h-[60vh]"
-          onDragOver={(e) => {
-            if (canAttach && Array.from(e.dataTransfer.types).includes('Files')) e.preventDefault()
-          }}
-          onDrop={(e) => {
-            // A dropped folder has no type and no bytes to read.
-            const files = Array.from(e.dataTransfer.files).filter((f) => f.type || f.size)
-            if (!canAttach || !files.length) return
-            e.preventDefault()
-            void addFiles(files)
-          }}
-        >
           {preview ? (
             <div
               key="preview"
@@ -337,14 +339,12 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
                   return
                 }
                 if (plan.text) {
-                  const el = e.currentTarget
-                  const at = el.selectionStart
-                  applyTo(el, { from: at, to: el.selectionEnd, text: plan.text, selStart: at + plan.text.length, selEnd: at + plan.text.length })
+                  const at = area.selectionStart
+                  applyTo(area, { from: at, to: area.selectionEnd, text: plan.text, selStart: at + plan.text.length, selEnd: at + plan.text.length })
                 }
                 void addFiles(plan.images)
               }}
               aria-keyshortcuts="Control+Enter Meta+Enter Control+Shift+L Meta+Shift+L"
-              autoFocus={isNew}
               value={draft.body}
               onChange={(e) => {
                 const { value, selectionStart: to } = e.currentTarget
@@ -355,11 +355,11 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
               onClick={() => setLinkSearch(null)}
               placeholder={t('ed.body')}
               spellCheck
-              className="field-sizing-content min-h-36 w-full resize-none bg-transparent leading-relaxed outline-none placeholder:text-muted-foreground animate-in fade-in-0 duration-200"
+              className="field-sizing-content min-h-36 w-full resize-none bg-transparent leading-relaxed outline-none placeholder:text-muted-foreground/60 animate-in fade-in-0 duration-200"
             />
           )}
           {!preview && linkSearch && (
-            <div className="rounded-lg border border-border p-2">
+            <div className="rounded-[10px] border border-border p-2">
               <p className="px-2 py-1 text-xs text-muted-foreground">{t('graph.linkNote')}</p>
               {linkOptions.length ? linkOptions.map((note) => (
                 <Button key={note.id} variant="ghost" size="sm" className="flex w-full justify-start" onClick={() => insertLink(note)}>
@@ -381,70 +381,59 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
               ))}
             </section>
           )}
+          {draft.reminder && !draft.trashedAt && (
+            <div className="mt-4 flex flex-wrap gap-1.5">
+              <ReminderMenu note={draft} onChange={change} variant="chip" />
+            </div>
+          )}
+          {uploads.length > 0 && (
+            <div className="mt-4 flex flex-wrap gap-2">
+              {uploads.map((u) => (
+                <ImagePlaceholder key={u.key} state="uploading" alt={u.name} preview={u.preview} progress={u.progress} onCancel={() => u.controller.abort()} />
+              ))}
+            </div>
+          )}
+          {draft.labels.length > 0 && (
+            <ul className="mt-4 flex flex-wrap gap-1.5">
+              {draft.labels.map((l) => (
+                <li key={l} className="max-w-full">
+                  <button
+                    type="button"
+                    className="block max-w-full truncate rounded-full bg-foreground/[0.07] px-2.5 py-1 text-xs"
+                    title={t('ed.removeLabel', { l })}
+                    aria-label={t('ed.removeLabel', { l })}
+                    onClick={() => change({ labels: draft.labels.filter((x) => x !== l) })}
+                  >
+                    {l}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
+      </div>
 
-        {draft.reminder && !draft.trashedAt && (
-          <div className="flex flex-wrap gap-1.5 px-5 pb-2">
-            <ReminderMenu note={draft} onChange={change} variant="chip" />
-          </div>
-        )}
-
-        {draft.labels.length > 0 && (
-          <ul className="flex flex-wrap gap-1.5 px-5 pb-2">
-            {draft.labels.map((l) => (
-              <li key={l} className="max-w-full">
-                <button
-                  type="button"
-                  className="block max-w-full truncate rounded-full bg-foreground/[0.07] px-2 py-0.5 text-xs hover:line-through"
-                  title={t('ed.removeLabel', { l })}
-                  onClick={() => change({ labels: draft.labels.filter((x) => x !== l) })}
-                >
-                  {l}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {uploads.length > 0 && (
-          <div className="flex flex-wrap gap-2 px-5 pb-2">
-            {uploads.map((u) => (
-              <ImagePlaceholder
-                key={u.key}
-                state="uploading"
-                alt={u.name}
-                preview={u.preview}
-                progress={u.progress}
-                onCancel={() => u.controller.abort()}
-              />
-            ))}
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center gap-0.5 px-3 pb-3 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:[scrollbar-width:none] max-sm:border-t max-sm:border-foreground/10 max-sm:pt-2 max-sm:pb-[calc(0.75rem+env(safe-area-inset-bottom))] [html[data-keyboard=open]_&]:pb-2">
-          {!draft.trashedAt && <LabelMenu value={draft.labels} allLabels={allLabels} onChange={(labels) => change({ labels })} />}
-          <NoteActions
-            note={draft}
-            onChange={(p) => change(p, 'trashedAt' in p || 'archived' in p)}
-            onDeleteForever={() => onDeleteForever(draft.id)}
-            onDuplicate={() => onDuplicate(draft)}
-          />
-          {!draft.trashedAt && (
+      <div className="flex shrink-0 items-center gap-0.5 border-t px-2 pt-1 pb-[calc(0.25rem+env(safe-area-inset-bottom))] [html[data-keyboard=open]_&]:pb-1">
+        {!draft.trashedAt && (
+          <>
             <Tooltip label={t('ed.checklist')}>
-              <Button variant="ghost" size="icon-sm" aria-label={t('ed.checklist')} aria-keyshortcuts="Control+Shift+L" onClick={checklist}>
+              <Button variant="ghost" size="icon" aria-label={t('ed.checklist')} aria-keyshortcuts="Control+Shift+L" onClick={checklist}>
                 <ListChecks />
               </Button>
             </Tooltip>
-          )}
-          {!draft.trashedAt && (
-            <>
-              <Tooltip label={t('ed.codeBlock')}>
-                <Button variant="ghost" size="icon-sm" aria-label={t('ed.codeBlock')} onClick={codeBlock}>
-                  <SquareCode />
-                </Button>
-              </Tooltip>
-              <Tooltip label={t('graph.linkNote')}>
-                <Button variant="ghost" size="icon-sm" aria-label={t('graph.linkNote')} onClick={() => {
+            <LabelMenu value={draft.labels} allLabels={allLabels} onChange={(labels) => change({ labels })} />
+            <ReminderMenu note={draft} onChange={change} variant="icon" />
+            <Tooltip label={t('ed.codeBlock')}>
+              <Button variant="ghost" size="icon" aria-label={t('ed.codeBlock')} onClick={codeBlock}>
+                <SquareCode />
+              </Button>
+            </Tooltip>
+            <Tooltip label={t('graph.linkNote')}>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={t('graph.linkNote')}
+                onClick={() => {
                   const insert = (el: HTMLTextAreaElement) => {
                     const from = el.selectionStart
                     applyTo(el, { from, to: el.selectionEnd, text: '[[', selStart: from + 2, selEnd: from + 2 })
@@ -452,56 +441,44 @@ export function NoteEditor({ note, transitionName, allLabels, noteLinks, backlin
                   if (bodyRef.current) insert(bodyRef.current)
                   else {
                     edit('edit')
-                    requestAnimationFrame(() => { if (bodyRef.current) insert(bodyRef.current) })
+                    requestAnimationFrame(() => {
+                      if (bodyRef.current) insert(bodyRef.current)
+                    })
                   }
-                }}><Link2 /></Button>
-              </Tooltip>
-              {noteLinks.has(draft.id) && (
-                <Tooltip label={t('graph.around')}>
-                  <Button variant="ghost" size="icon-sm" aria-label={t('graph.around')} onClick={() => onGraph(draft)}><Network /></Button>
-                </Tooltip>
-              )}
-            </>
-          )}
-          {canAttach && (
-            <>
-              <Tooltip label={t('ed.attach')}>
-                <Button variant="ghost" size="icon-sm" aria-label={t('ed.attach')} onClick={() => fileInput.current?.click()}>
-                  <Paperclip />
-                </Button>
-              </Tooltip>
-              <input
-                ref={fileInput}
-                type="file"
-                hidden
-                multiple
-                onChange={(e) => {
-                  const files = Array.from(e.target.files ?? [])
-                  e.target.value = ''
-                  void addFiles(files)
                 }}
-              />
-            </>
-          )}
-          <Segmented
-            className="ms-1 shrink-0 max-sm:ms-auto"
-            label={t('ed.mode')}
-            value={preview ? 'preview' : 'edit'}
-            onChange={edit}
-            options={[
-              { value: 'edit', label: t('ed.edit') },
-              { value: 'preview', label: t('ed.preview') },
-            ]}
-          />
-          <span className="ms-auto px-2 text-xs text-muted-foreground max-sm:hidden" aria-live="polite">
-            {status}
-          </span>
-          <Button variant="ghost" size="sm" className="max-sm:hidden" onClick={() => onClose(draft)}>
-            {t('common.close')}
+              >
+                <Link2 />
+              </Button>
+            </Tooltip>
+          </>
+        )}
+        {canAttach && (
+          <>
+            <Tooltip label={t('ed.attach')}>
+              <Button variant="ghost" size="icon" aria-label={t('ed.attach')} onClick={() => fileInput.current?.click()}>
+                <Paperclip />
+              </Button>
+            </Tooltip>
+            <input
+              ref={fileInput}
+              type="file"
+              hidden
+              multiple
+              onChange={(e) => {
+                const files = Array.from(e.target.files ?? [])
+                e.target.value = ''
+                void addFiles(files)
+              }}
+            />
+          </>
+        )}
+        <Tooltip label={t('nb.newNote')}>
+          <Button variant="ghost" size="icon" className="ms-auto text-link" aria-label={t('nb.newNote')} onClick={onNew}>
+            <SquarePen />
           </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
+        </Tooltip>
+      </div>
+    </section>
   )
 }
 

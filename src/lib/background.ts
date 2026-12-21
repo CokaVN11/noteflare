@@ -1,6 +1,6 @@
 /** Page background presets (per device). Only --background changes; cards, text and note colors keep their theme values. */
 export const BACKGROUNDS = [
-  { id: 'default', light: '#f7f6f4', dark: '#18181a' }, // = index.css
+  { id: 'default', light: '#f2f2f7', dark: '#000000' }, // = index.css
   { id: 'warm', light: '#f6f0e6', dark: '#1c1915' },
   { id: 'gray', light: '#f1f2f3', dark: '#161718' },
   { id: 'blue', light: '#edf2f8', dark: '#141922' },

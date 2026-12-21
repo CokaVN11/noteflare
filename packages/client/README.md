@@ -1,8 +1,8 @@
 # @noteflare/client
 
-TypeScript SDK for [NoteFlare](https://github.com/homielab/noteflare), the end-to-end
-encrypted notes app that runs on Cloudflare. Notes are decrypted and encrypted here,
-on the client; the server only ever sees ciphertext.
+TypeScript SDK for [NoteFlare](https://github.com/homielab/noteflare), the notes app
+that runs on Cloudflare. Notes are plain JSON: a token is all you need, and the server
+can read what you store.
 
 Works in Node 20+, Deno, Bun, browsers and browser extensions.
 
@@ -10,7 +10,6 @@ Works in Node 20+, Deno, Bun, browsers and browser extensions.
 import { NoteFlareClient } from '@noteflare/client'
 
 const nf = new NoteFlareClient({ url: 'https://notes.example.com', token: 'nf_…' })
-await nf.unlock('your passphrase')
 
 for (const note of await nf.list()) console.log(note.title)
 const n = await nf.create({ title: 'Groceries', body: '- [ ] milk', labels: ['home'] })
@@ -23,7 +22,7 @@ await nf.append(n.id, '- [ ] eggs')
 - Behind Cloudflare Access, allow `/api/v1` for API clients, or pass a service token:
   `new NoteFlareClient({ url, token, headers: { 'CF-Access-Client-Id': '…', 'CF-Access-Client-Secret': '…' } })`.
 
-Full guide, endpoints and the encryption format: [docs/API.md](https://github.com/homielab/noteflare/blob/main/docs/API.md).
+Full guide and endpoints: [docs/API.md](https://github.com/homielab/noteflare/blob/main/docs/API.md).
 
 ## Develop
 
