@@ -7,6 +7,7 @@ import { openApiSpec } from './openapi'
 import { dispatchUpdate, selfUpdateRepo, UpdateDispatchError, versionInfo, type UpdateEnv } from './updates'
 import { notifyLive } from './live'
 import { isRateLimited, rateLimitedBody, RETRY_AFTER_S, type RateLimiter } from './rateLimit'
+import { notifySettledNotes, type NotesSyncEnv } from './notesSync'
 import { dropNoteReminders, parseSubscription, PUSH_CRON, removeSubscription, saveSubscription, sendDuePushes, isPushEndpoint, vapidKeys } from './push'
 import { canonicalize, fetchPostMeta, parsePostUrl } from './posts'
 import { buildPostNote, originalPostLink, textWithoutUrl } from './posts/note'
@@ -36,7 +37,7 @@ import {
   type TokenScope,
 } from '../shared/types'
 
-interface Env extends AccessEnv, UpdateEnv {
+interface Env extends AccessEnv, UpdateEnv, NotesSyncEnv {
   DB: D1Database
   ASSETS: Fetcher
   /** Optional R2 bucket for image attachments. Without it the feature is off. */
@@ -740,7 +741,11 @@ export default {
   async scheduled(event, env) {
     // Every 5 minutes: reminders that are due. Without the tables (migration not applied) there is nothing to send.
     if (event.cron === PUSH_CRON) {
-      await sendDuePushes(env.DB, Date.now()).catch((e) => console.error('push', e))
+      const now = Date.now()
+      await Promise.all([
+        sendDuePushes(env.DB, now).catch((e) => console.error('push', e)),
+        notifySettledNotes(env.DB, env, now).catch((e) => console.error('notes sync', e)),
+      ])
       return
     }
     await env.DB.prepare('DELETE FROM notes WHERE trashed_at IS NOT NULL AND trashed_at < ?')
